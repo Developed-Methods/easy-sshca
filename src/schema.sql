@@ -8,6 +8,13 @@ CREATE TABLE zones (
 CREATE UNIQUE INDEX zone_ca_public_key ON zones(public_key);
 CREATE UNIQUE INDEX zone_ca_fingerprint ON zones(fingerprint);
 CREATE TABLE zone_removals (zone_id TEXT PRIMARY KEY REFERENCES zones(id), removed_at INTEGER NOT NULL);
+CREATE TABLE zone_migrations (
+ zone_id TEXT PRIMARY KEY REFERENCES zones(id), private_key TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
+ fingerprint TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+);
+CREATE TABLE retired_zone_keys (
+ fingerprint TEXT PRIMARY KEY, zone_id TEXT NOT NULL REFERENCES zones(id), public_key TEXT NOT NULL, retired_at INTEGER NOT NULL
+);
 CREATE TABLE users (
  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1, removed INTEGER NOT NULL DEFAULT 0,
  max_duration INTEGER NOT NULL CHECK(max_duration > 0), totp_secret TEXT, pending_secret TEXT, pending_expires INTEGER,

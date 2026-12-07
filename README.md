@@ -41,7 +41,7 @@ Do not combine `--config -` with other stdin inputs, including `--totp-stdin`, `
 
 ### 2. Generate an SSH key
 
-The CA signs Ed25519 keys only. If you already have an Ed25519 key, skip this step and use it.
+The CA signs `ed25519` and `mldsa44-ed25519` keys. If you already have one, skip this step and use it.
 
 To make a new key:
 
@@ -53,10 +53,20 @@ This writes the private key to `~/.ssh/id_ed25519` and the public key to `~/.ssh
 
 `gen-key` never overwrites. If either file exists, it stops with `key files already exist`.
 
+For a post-quantum key, pass `--type mldsa44-ed25519`:
+
+```sh
+easy-sshca gen-key --type mldsa44-ed25519
+```
+
+This writes `~/.ssh/id_mldsa44_ed25519` and `~/.ssh/id_mldsa44_ed25519.pub`. The key combines ML-DSA-44 and Ed25519 signatures. Both your OpenSSH client and the hosts need OpenSSH 10.6 or later to use it.
+
 `ssh-keygen` works too, and it can protect the private key with a passphrase:
 
 ```sh
 ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
+# Or, with OpenSSH 10.6 or later:
+ssh-keygen -t mldsa44-ed25519 -f ~/.ssh/id_mldsa44_ed25519
 ```
 
 Note: a passphrase never reaches the CA. Signing reads the public key only.
@@ -220,6 +230,8 @@ A zone owns one CA key. Create one called `production`:
 easy-sshca --config ./my-ca/admin.yaml admin zone add production --max-duration 1d
 ```
 
+The CA key is `ed25519` by default. For a post-quantum CA key, add `--algorithm mldsa44-ed25519`. Every host in the zone needs OpenSSH 10.6 or later to trust it. A zone with either CA algorithm can sign either kind of user key.
+
 Print the zone's CA public key:
 
 ```sh
@@ -257,7 +269,7 @@ Delete your copy after delivery. To revoke a leaked token, run `admin access-tok
 
 ## Importing an existing CA
 
-To reuse an existing Ed25519 SSH CA, import its unencrypted OpenSSH private key instead of running `zone add`:
+To reuse an existing `ed25519` or `mldsa44-ed25519` SSH CA, import its unencrypted OpenSSH private key instead of running `zone add`:
 
 ```sh
 easy-sshca --config ./my-ca/admin.yaml admin zone import production --file ./existing_ca
@@ -267,11 +279,49 @@ easy-sshca --config ./my-ca/admin.yaml admin zone import production --stdin < ./
 
 Import creates a new zone and preserves the CA fingerprint. It never replaces an existing zone.
 
-Each CA key can belong to only one zone, including inactive zones. Changing a key's comment does not create a new CA identity.
+Each CA key can belong to only one zone, including inactive zones. This also covers pending migration keys and keys retired by a migration. Changing a key's comment does not create a new CA identity.
 
 Remove a zone and revoke all of its user grants with `easy-sshca --config ./my-ca/admin.yaml admin zone remove production`. Removal preserves certificate history and prevents the CA key from being imported again.
 
 Before importing, inventory every host that already trusts the CA. Treat those hosts as part of the zone's access scope. OpenSSH enforces CA trust and principals, not this application's zone names. Use a fresh CA key when hosts require separate access scopes.
+
+## Migrating a zone to mldsa44-ed25519
+
+An existing zone can move from its `ed25519` CA key to a new `mldsa44-ed25519` CA key without breaking logins. A certificate carries one CA signature, so every host must trust the new key before the CA signs with it. The migration has two steps.
+
+Before you start, upgrade every host in the zone to OpenSSH 10.6 or later. Older versions cannot verify `mldsa44-ed25519` signatures.
+
+### 1. Start the migration
+
+```sh
+easy-sshca --config ./my-ca/admin.yaml admin zone migrate start production
+```
+
+This generates a pending `mldsa44-ed25519` CA key. The zone keeps signing with its current key.
+
+While the migration is pending, `pub-key production` prints both keys, with the new one marked `(pending migration)`. `https://ca.example.com:9444/zones/production/ca.pub` serves both keys, one per line. `admin zone list` shows the pending algorithm under `Migrating to`.
+
+### 2. Make every host trust both keys
+
+Put both keys in each host's `TrustedUserCAKeys` file. Hosts that fetch `ca.pub` get both keys on their next fetch. The `ETag` changes when the set of keys changes.
+
+Existing certificates keep working, because the current key is still trusted.
+
+### 3. Finish the migration
+
+When every host trusts the new key, finish the migration:
+
+```sh
+easy-sshca --config ./my-ca/admin.yaml admin zone migrate finish production
+```
+
+The zone now signs with the new key, and the old key is retired. Certificates signed by the old key stay valid on hosts that still trust it, until they expire. After the longest certificate duration has passed, remove the old key from `TrustedUserCAKeys`. `ca.pub` serves only the new key.
+
+To cancel before finishing, run `admin zone migrate abort production`. The zone keeps its current key and discards the pending one.
+
+Retired and discarded keys can never be imported again. Removing a zone also discards its pending key. Users do not need to change anything: a `mldsa44-ed25519` CA signs `ed25519` user keys too.
+
+`migrate start` takes `--algorithm`, which defaults to `mldsa44-ed25519`. Pass `--algorithm ed25519` to rotate to a fresh `ed25519` key the same way.
 
 ### Metrics and audit retention
 

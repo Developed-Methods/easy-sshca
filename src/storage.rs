@@ -5,14 +5,13 @@ use crate::{
     auth::{self, KeyKind},
     error::{Error, Result},
     protocol::{Command, Operation, Reply, Resource},
-    signing::{self, CertificateRequest},
+    signing::{self, Algorithm, CertificateRequest, KeyPair},
 };
 use anyhow::Context;
 use fs2::FileExt;
 use indoc::indoc;
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use ssh_key::{HashAlg, PrivateKey};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -43,7 +42,7 @@ const MAX_INSTANCE_NAME_LEN: usize = 128;
 pub struct Database {
     connection: Connection,
     pub issuance_count: u64,
-    keys: HashMap<String, PrivateKey>,
+    keys: HashMap<String, KeyPair>,
     _lock: DatabaseLock,
 }
 
@@ -427,13 +426,26 @@ fn upgrade_schema(tx: &Transaction<'_>) -> Result<()> {
             zone_id TEXT PRIMARY KEY REFERENCES zones(id),
             removed_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS zone_migrations (
+            zone_id TEXT PRIMARY KEY REFERENCES zones(id),
+            private_key TEXT NOT NULL,
+            public_key TEXT NOT NULL UNIQUE,
+            fingerprint TEXT NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS retired_zone_keys (
+            fingerprint TEXT PRIMARY KEY,
+            zone_id TEXT NOT NULL REFERENCES zones(id),
+            public_key TEXT NOT NULL,
+            retired_at INTEGER NOT NULL
+        );
     "))?;
     Ok(())
 }
 
 /// Load the CA key of every zone that has not been removed, verifying that
 /// stored fingerprints match the keys and that no two zones share a CA.
-fn load_zone_keys(tx: &Transaction<'_>) -> Result<HashMap<String, PrivateKey>> {
+fn load_zone_keys(tx: &Transaction<'_>) -> Result<HashMap<String, KeyPair>> {
     #[rustfmt::skip]
     let mut statement = tx.prepare(indoc!("
         SELECT
@@ -457,8 +469,8 @@ fn load_zone_keys(tx: &Transaction<'_>) -> Result<HashMap<String, PrivateKey>> {
     let mut keys = HashMap::new();
     for row in rows {
         let (id, pem, name, stored_fingerprint, removed) = row?;
-        let ca = PrivateKey::from_openssh(pem.as_bytes())?;
-        let fingerprint = ca.fingerprint(HashAlg::Sha256).to_string();
+        let ca = KeyPair::from_openssh(&pem)?;
+        let fingerprint = ca.public_key().fingerprint();
         if let Some(other) = owners.insert(fingerprint.clone(), name.clone()) {
             return Err(Error::failed_precondition(
                 "DUPLICATE_CA",
@@ -679,7 +691,7 @@ fn ensure_idempotency_capacity(tx: &Transaction<'_>) -> Result<()> {
 /// A change to the in-memory CA key cache, applied after the transaction commits.
 enum CacheUpdate {
     Unchanged,
-    Insert(String, Box<PrivateKey>),
+    Insert(String, Box<KeyPair>),
     Remove(String),
 }
 
@@ -697,12 +709,15 @@ impl<'a> Mutation<'a> {
         op: Operation,
         key: &auth::Key,
         command: &Command,
-        keys: &HashMap<String, PrivateKey>,
+        keys: &HashMap<String, KeyPair>,
     ) -> Result<CacheUpdate> {
         use Operation::*;
         match op {
             CreateZone | ImportZone => return self.create_zone(op, command),
             RemoveZone => return self.remove_zone(command),
+            StartZoneMigration => self.start_zone_migration(command)?,
+            FinishZoneMigration => return self.finish_zone_migration(command),
+            AbortZoneMigration => self.abort_zone_migration(command)?,
             CreateUser => self.create_user(command)?,
             UpdateZone => self.update_zone(command)?,
             UpdateUser => self.update_user(command)?,
@@ -768,23 +783,12 @@ impl<'a> Mutation<'a> {
         let ca = if op == Operation::ImportZone {
             signing::import(&command.secret)?
         } else {
-            signing::generate(&command.name)?
+            KeyPair::generate(command.algorithm.parse()?, &command.name)?
         };
-        let pem = ca.to_openssh(ssh_key::LineEnding::LF)?;
+        let pem = ca.to_openssh()?;
         let public_key = ca.public_key().to_openssh()?;
-        let fingerprint = ca.public_key().fingerprint(HashAlg::Sha256).to_string();
-        #[rustfmt::skip]
-        let duplicate: bool = self.db.query_row(indoc!("
-            SELECT EXISTS(SELECT 1 FROM zones WHERE fingerprint = ?1)
-        "), [
-            &fingerprint,
-        ], |row| row.get(0))?;
-        if duplicate {
-            return Err(Error::already_exists(
-                "DUPLICATE_CA",
-                "CA key already belongs to a zone, including inactive zones",
-            ));
-        }
+        let fingerprint = ca.public_key().fingerprint();
+        ensure_unused_ca(self.db, &fingerprint)?;
         #[rustfmt::skip]
         self.db.execute(indoc!("
             INSERT INTO zones (
@@ -807,6 +811,7 @@ impl<'a> Mutation<'a> {
             max_duration: command.max_duration,
             active: true,
             fingerprint,
+            algorithm: ca.algorithm().to_string(),
             ..Default::default()
         });
         Ok(CacheUpdate::Insert(id, Box::new(ca)))
@@ -826,6 +831,7 @@ impl<'a> Mutation<'a> {
         ])?;
         self.db
             .execute("DELETE FROM user_zones WHERE zone_id = ?1", [&zone])?;
+        retire_migration_key(self.db, &zone, self.now)?;
         #[rustfmt::skip]
         self.db.execute(indoc!("
             INSERT INTO zone_removals (zone_id, removed_at)
@@ -835,6 +841,128 @@ impl<'a> Mutation<'a> {
             self.now,
         ])?;
         Ok(CacheUpdate::Remove(zone))
+    }
+
+    /// Add a pending CA key to a zone. Hosts can trust it alongside the
+    /// current key while the zone keeps signing with the current key.
+    fn start_zone_migration(&mut self, command: &Command) -> Result<()> {
+        let zone = zone_id(self.db, &command.name)?;
+        let algorithm = match command.algorithm.as_str() {
+            "" => Algorithm::MlDsa44Ed25519,
+            name => name.parse()?,
+        };
+        #[rustfmt::skip]
+        let pending: bool = self.db.query_row(indoc!("
+            SELECT EXISTS(SELECT 1 FROM zone_migrations WHERE zone_id = ?1)
+        "), [
+            &zone,
+        ], |row| row.get(0))?;
+        if pending {
+            return Err(Error::failed_precondition(
+                "MIGRATION_PENDING",
+                "zone already has a pending CA key; finish or abort that migration first",
+            ));
+        }
+        let ca = KeyPair::generate(algorithm, &command.name)?;
+        let pem = ca.to_openssh()?;
+        let public_key = ca.public_key().to_openssh()?;
+        let fingerprint = ca.public_key().fingerprint();
+        ensure_unused_ca(self.db, &fingerprint)?;
+        #[rustfmt::skip]
+        self.db.execute(indoc!("
+            INSERT INTO zone_migrations (zone_id, private_key, public_key, fingerprint, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+        "), params![
+            zone,
+            &*pem,
+            public_key,
+            fingerprint,
+            self.now,
+        ])?;
+        let current = zone_keys(self.db, &zone)?;
+        self.reply.public_key = current.public_key;
+        self.reply.fingerprint = current.fingerprint;
+        self.reply.migration_public_key = public_key;
+        self.reply.migration_fingerprint = fingerprint;
+        Ok(())
+    }
+
+    /// Replace a zone's CA key with its pending key and retire the old key.
+    fn finish_zone_migration(&mut self, command: &Command) -> Result<CacheUpdate> {
+        let zone = zone_id(self.db, &command.name)?;
+        #[rustfmt::skip]
+        let pending = self.db.query_row(indoc!("
+            SELECT private_key, public_key, fingerprint
+            FROM zone_migrations
+            WHERE zone_id = ?1
+        "), [
+            &zone,
+        ], |row| Ok((
+            Zeroizing::new(row.get::<_, String>(0)?),
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))).optional()?;
+        let Some((pem, public_key, fingerprint)) = pending else {
+            return Err(Error::failed_precondition(
+                "NO_MIGRATION",
+                "zone has no pending CA key; start a migration first",
+            ));
+        };
+        let ca = KeyPair::from_openssh(&pem)?;
+        if ca.public_key().fingerprint() != fingerprint {
+            return Err(Error::failed_precondition(
+                "CA_IDENTITY_MISMATCH",
+                format!(
+                    "zone {:?} has an inconsistent pending CA fingerprint",
+                    command.name
+                ),
+            ));
+        }
+        #[rustfmt::skip]
+        self.db.execute(indoc!("
+            INSERT INTO retired_zone_keys (fingerprint, zone_id, public_key, retired_at)
+            SELECT fingerprint, id, public_key, ?2
+            FROM zones
+            WHERE id = ?1
+        "), params![
+            zone,
+            self.now,
+        ])?;
+        self.db
+            .execute("DELETE FROM zone_migrations WHERE zone_id = ?1", [&zone])?;
+        #[rustfmt::skip]
+        self.db.execute(indoc!("
+            UPDATE zones
+            SET private_key = ?1,
+                public_key = ?2,
+                fingerprint = ?3,
+                updated_at = ?4
+            WHERE id = ?5
+        "), params![
+            &*pem,
+            public_key,
+            fingerprint,
+            self.now,
+            zone,
+        ])?;
+        self.reply.public_key = public_key;
+        self.reply.fingerprint = fingerprint;
+        Ok(CacheUpdate::Insert(zone, Box::new(ca)))
+    }
+
+    /// Discard a zone's pending CA key.
+    fn abort_zone_migration(&mut self, command: &Command) -> Result<()> {
+        let zone = zone_id(self.db, &command.name)?;
+        if !retire_migration_key(self.db, &zone, self.now)? {
+            return Err(Error::failed_precondition(
+                "NO_MIGRATION",
+                "zone has no pending CA key",
+            ));
+        }
+        let current = zone_keys(self.db, &zone)?;
+        self.reply.public_key = current.public_key;
+        self.reply.fingerprint = current.fingerprint;
+        Ok(())
     }
 
     fn create_user(&mut self, command: &Command) -> Result<()> {
@@ -1172,7 +1300,7 @@ impl<'a> Mutation<'a> {
     fn sign_certificate(
         &mut self,
         command: &Command,
-        keys: &HashMap<String, PrivateKey>,
+        keys: &HashMap<String, KeyPair>,
     ) -> Result<()> {
         let actor = self.token_actor()?;
         auth::validate_name(&command.zone)?;
@@ -1205,9 +1333,7 @@ impl<'a> Mutation<'a> {
                 duration,
             },
         )?;
-        let fingerprint = ssh_key::PublicKey::from_openssh(&command.public_key)?
-            .fingerprint(HashAlg::Sha256)
-            .to_string();
+        let fingerprint = signing::PublicKey::from_openssh(&command.public_key)?.fingerprint();
         #[rustfmt::skip]
         self.db.execute(indoc!("
             UPDATE zones
@@ -1329,6 +1455,76 @@ fn zone_id(db: &Connection, name: &str) -> Result<String> {
     Ok(id)
 }
 
+/// Reject a CA key that belongs to a zone, is pending in a migration, or
+/// was retired. Hosts may still trust any of them.
+fn ensure_unused_ca(db: &Connection, fingerprint: &str) -> Result<()> {
+    #[rustfmt::skip]
+    let used: bool = db.query_row(indoc!("
+        SELECT EXISTS(SELECT 1 FROM zones WHERE fingerprint = ?1)
+            OR EXISTS(SELECT 1 FROM zone_migrations WHERE fingerprint = ?1)
+            OR EXISTS(SELECT 1 FROM retired_zone_keys WHERE fingerprint = ?1)
+    "), [
+        fingerprint,
+    ], |row| row.get(0))?;
+    if used {
+        return Err(Error::already_exists(
+            "DUPLICATE_CA",
+            "CA key already belongs to a zone, including inactive zones, migrations and retired keys",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete a zone's pending CA key, keeping its public half on record so it
+/// cannot be imported again. Returns whether there was a pending key.
+fn retire_migration_key(db: &Connection, zone: &str, now: u64) -> Result<bool> {
+    #[rustfmt::skip]
+    db.execute(indoc!("
+        INSERT INTO retired_zone_keys (fingerprint, zone_id, public_key, retired_at)
+        SELECT fingerprint, zone_id, public_key, ?2
+        FROM zone_migrations
+        WHERE zone_id = ?1
+    "), params![
+        zone,
+        now,
+    ])?;
+    let removed = db.execute("DELETE FROM zone_migrations WHERE zone_id = ?1", [zone])?;
+    Ok(removed > 0)
+}
+
+/// A zone's current CA public key and any pending migration key.
+#[derive(Default)]
+struct ZoneKeys {
+    public_key: String,
+    fingerprint: String,
+    migration_public_key: String,
+    migration_fingerprint: String,
+}
+
+fn zone_keys(db: &Connection, zone: &str) -> Result<ZoneKeys> {
+    #[rustfmt::skip]
+    let keys = db.query_row(indoc!("
+        SELECT z.public_key, z.fingerprint, coalesce(m.public_key, ''), coalesce(m.fingerprint, '')
+        FROM zones AS z
+        LEFT JOIN zone_migrations AS m ON m.zone_id = z.id
+        WHERE z.id = ?1
+    "), [
+        zone,
+    ], |row| Ok(ZoneKeys {
+        public_key: row.get(0)?,
+        fingerprint: row.get(1)?,
+        migration_public_key: row.get(2)?,
+        migration_fingerprint: row.get(3)?,
+    }))?;
+    Ok(keys)
+}
+
+fn algorithm_name(public_key: &str) -> String {
+    Algorithm::of_public_key(public_key)
+        .map(|algorithm| algorithm.to_string())
+        .unwrap_or_default()
+}
+
 fn check_totp(db: &Connection, actor: &TokenActor, code: &str, now: u64) -> Result<()> {
     let Some(secret) = &actor.totp else {
         return Ok(());
@@ -1389,19 +1585,22 @@ fn audit(
 fn public_key(db: &Connection, zone: &str, request_id: &str) -> Result<Reply> {
     auth::validate_name(zone)?;
     #[rustfmt::skip]
-    let (public_key, fingerprint) = db.query_row(indoc!("
-        SELECT public_key, fingerprint
+    let id: String = db.query_row(indoc!("
+        SELECT id
         FROM zones
         WHERE name = ?1
           AND active = 1
           AND id NOT IN (SELECT zone_id FROM zone_removals)
     "), [
         zone,
-    ], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    ], |row| row.get(0))?;
+    let keys = zone_keys(db, &id)?;
     Ok(Reply {
         request_id: request_id.into(),
-        public_key,
-        fingerprint,
+        public_key: keys.public_key,
+        fingerprint: keys.fingerprint,
+        migration_public_key: keys.migration_public_key,
+        migration_fingerprint: keys.migration_fingerprint,
         ..Default::default()
     })
 }
@@ -1491,6 +1690,12 @@ fn list(db: &Connection, op: Operation, command: &Command) -> Result<Reply> {
         };
         if op == Operation::ListUsers {
             resource.zones = granted_zones(db, &resource.id)?;
+        }
+        if op == Operation::ListZones {
+            let keys = zone_keys(db, &resource.id)?;
+            resource.algorithm = algorithm_name(&keys.public_key);
+            resource.migration_algorithm = algorithm_name(&keys.migration_public_key);
+            resource.migration_fingerprint = keys.migration_fingerprint;
         }
         resources.push(resource);
     }

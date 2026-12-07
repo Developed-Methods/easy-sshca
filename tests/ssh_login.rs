@@ -1,6 +1,12 @@
 use easy_sshca::protocol::Operation;
-use easy_sshca::{auth, config, protocol::Command, signing, storage::Database};
+use easy_sshca::{
+    auth, config,
+    protocol::Command,
+    signing::{Algorithm, KeyPair},
+    storage::Database,
+};
 use std::{
+    path::PathBuf,
     process::{Command as Process, Stdio},
     time::Duration,
 };
@@ -20,26 +26,76 @@ impl Drop for Daemon {
 #[test]
 #[ignore = "requires /usr/sbin/sshd and a login-capable local account"]
 fn certificate_login_and_expiry() {
+    login_and_expiry(Algorithm::Ed25519, Algorithm::Ed25519);
+}
+
+/// Every pairing of CA and user key algorithms. Set `EASY_SSHCA_OPENSSH_DIR`
+/// to an OpenSSH 10.6 or later build directory (containing `sshd`,
+/// `sshd-session`, `sshd-auth` and `ssh`) unless the system OpenSSH supports
+/// ssh-mldsa44-ed25519.
+#[test]
+#[ignore = "requires OpenSSH 10.6 or later and a login-capable local account"]
+fn mldsa44_ed25519_certificate_login_and_expiry() {
+    for ca in [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519] {
+        for user in [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519] {
+            if (ca, user) != (Algorithm::Ed25519, Algorithm::Ed25519) {
+                login_and_expiry(ca, user);
+            }
+        }
+    }
+}
+
+/// The OpenSSH programs to test against.
+struct OpenSsh {
+    sshd: PathBuf,
+    ssh: PathBuf,
+    /// Extra sshd configuration for an uninstalled build.
+    config: String,
+}
+
+impl OpenSsh {
+    fn find() -> Self {
+        match std::env::var_os("EASY_SSHCA_OPENSSH_DIR") {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                Self {
+                    sshd: dir.join("sshd"),
+                    ssh: dir.join("ssh"),
+                    config: format!(
+                        "SshdSessionPath {}\nSshdAuthPath {}\n",
+                        dir.join("sshd-session").display(),
+                        dir.join("sshd-auth").display()
+                    ),
+                }
+            }
+            None => Self {
+                sshd: "/usr/sbin/sshd".into(),
+                ssh: "ssh".into(),
+                config: String::new(),
+            },
+        }
+    }
+}
+
+fn login_and_expiry(ca_algorithm: Algorithm, user_algorithm: Algorithm) {
+    let openssh = OpenSsh::find();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let username = String::from_utf8(Process::new("id").arg("-un").output().unwrap().stdout)
         .unwrap()
         .trim()
         .to_string();
-    let host = signing::generate("host").unwrap();
-    let client = signing::generate("client").unwrap();
+    let host = KeyPair::generate(Algorithm::Ed25519, "host").unwrap();
+    let client = KeyPair::generate(user_algorithm, "client").unwrap();
     config::exclusive(
         &root.join("host"),
-        host.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
+        host.to_openssh().unwrap().as_bytes(),
         0o600,
     )
     .unwrap();
     config::exclusive(
         &root.join("client"),
-        client
-            .to_openssh(ssh_key::LineEnding::LF)
-            .unwrap()
-            .as_bytes(),
+        client.to_openssh().unwrap().as_bytes(),
         0o600,
     )
     .unwrap();
@@ -54,6 +110,7 @@ fn certificate_login_and_expiry() {
         &Command {
             name: "test".into(),
             max_duration: 60,
+            algorithm: ca_algorithm.name().into(),
             ..request()
         },
     )
@@ -118,9 +175,9 @@ fn certificate_login_and_expiry() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    std::fs::write(root.join("sshd_config"),format!("ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nPidFile {}\nTrustedUserCAKeys {}\nAuthorizedKeysFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\nAllowUsers {username}\n",root.join("host").display(),root.join("sshd.pid").display(),root.join("ca.pub").display())).unwrap();
+    std::fs::write(root.join("sshd_config"),format!("ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nPidFile {}\nTrustedUserCAKeys {}\nAuthorizedKeysFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\nAllowUsers {username}\n{}",root.join("host").display(),root.join("sshd.pid").display(),root.join("ca.pub").display(),openssh.config)).unwrap();
     let mut daemon = Daemon(
-        Process::new("/usr/sbin/sshd")
+        Process::new(&openssh.sshd)
             .args(["-D", "-e", "-f"])
             .arg(root.join("sshd_config"))
             .stdout(Stdio::null())
@@ -141,7 +198,7 @@ fn certificate_login_and_expiry() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let login = || {
-        Process::new("ssh")
+        Process::new(&openssh.ssh)
             .args([
                 "-F",
                 "/dev/null",
@@ -168,7 +225,7 @@ fn certificate_login_and_expiry() {
     let result = login();
     assert!(
         result.status.success(),
-        "{}\n{}",
+        "{ca_algorithm} CA, {user_algorithm} user: {}\n{}",
         String::from_utf8_lossy(&result.stderr),
         std::fs::read_to_string(root.join("sshd.log")).unwrap()
     );

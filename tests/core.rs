@@ -987,7 +987,7 @@ fn configs_accept_inline_and_external_secret_sources() {
 fn imported_ca_preserves_identity_signs_and_survives_restart() {
     let mut f = Fixture::new();
     let ca = signing::generate("existing CA").unwrap();
-    let pem = ca.to_openssh(ssh_key::LineEnding::LF).unwrap();
+    let pem = ca.to_openssh().unwrap();
     let import = Command {
         name: "imported".into(),
         secret: pem.to_string(),
@@ -999,7 +999,7 @@ fn imported_ca_preserves_identity_signs_and_survives_restart() {
             .unwrap();
     assert_eq!(
         result.resources[0].fingerprint,
-        ca.fingerprint(ssh_key::HashAlg::Sha256).to_string()
+        ca.public_key().fingerprint()
     );
     assert_eq!(
         f.db.execute(Operation::ImportZone, &f.admin, &import)
@@ -1010,7 +1010,7 @@ fn imported_ca_preserves_identity_signs_and_survives_restart() {
     duplicate.request_id = auth::new_id();
     duplicate.secret = signing::generate("different")
         .unwrap()
-        .to_openssh(ssh_key::LineEnding::LF)
+        .to_openssh()
         .unwrap()
         .to_string();
     assert_eq!(
@@ -1055,7 +1055,10 @@ fn imported_ca_preserves_identity_signs_and_survives_restart() {
             .unwrap();
     let certificate = ssh_key::Certificate::from_openssh(&signed.certificate).unwrap();
     certificate
-        .validate_at(auth::now(), [&ca.fingerprint(ssh_key::HashAlg::Sha256)])
+        .validate_at(
+            auth::now(),
+            [&ca.public_key().fingerprint().parse().unwrap()],
+        )
         .unwrap();
     drop(f.db);
     let mut db = Database::open(&f.dir.path().join("ca.db"), &f.secret).unwrap();
@@ -1071,7 +1074,10 @@ fn imported_ca_preserves_identity_signs_and_survives_restart() {
         .unwrap();
     ssh_key::Certificate::from_openssh(&signed.certificate)
         .unwrap()
-        .validate_at(auth::now(), [&ca.fingerprint(ssh_key::HashAlg::Sha256)])
+        .validate_at(
+            auth::now(),
+            [&ca.public_key().fingerprint().parse().unwrap()],
+        )
         .unwrap();
     let disk = std::fs::read(f.dir.path().join("ca.db")).unwrap();
     for line in pem
@@ -1144,10 +1150,7 @@ fn duplicate_ca_imports_are_atomic_and_ignore_comments_and_zone_state() {
             ca.set_comment(comment);
             let request = Command {
                 name: "restricted".into(),
-                secret: ca
-                    .to_openssh(ssh_key::LineEnding::CRLF)
-                    .unwrap()
-                    .to_string(),
+                secret: ca.to_openssh().unwrap().replace('\n', "\r\n"),
                 max_duration: 60,
                 ..cmd()
             };
@@ -1181,7 +1184,7 @@ fn duplicate_ca_imports_are_atomic_and_ignore_comments_and_zone_state() {
             name: "restricted".into(),
             secret: signing::generate("fresh CA")
                 .unwrap()
-                .to_openssh(ssh_key::LineEnding::LF)
+                .to_openssh()
                 .unwrap()
                 .to_string(),
             max_duration: 60,
