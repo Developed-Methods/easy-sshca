@@ -183,7 +183,7 @@ impl Database {
         deadline: Instant,
     ) -> Result<Self> {
         let mut connection = connect(path, secret).map_err(|_| Error::auth())?;
-        set_deadline(&connection, Some(deadline))?;
+        set_deadline(&mut connection, Some(deadline))?;
         let version: i64 = connection
             .query_row("SELECT version FROM metadata", [], |row| row.get(0))
             .map_err(|_| Error::auth())?;
@@ -203,7 +203,7 @@ impl Database {
             connection.query_row("SELECT count(*) FROM issued_certificates", [], |row| {
                 row.get(0)
             })?;
-        set_deadline(&connection, None)?;
+        set_deadline(&mut connection, None)?;
         Ok(Self {
             connection,
             issuance_count,
@@ -252,9 +252,9 @@ impl Database {
         credential: &str,
         command: &Command,
     ) -> Result<Reply> {
-        set_deadline(&self.connection, Some(deadline))?;
+        set_deadline(&mut self.connection, Some(deadline))?;
         let result = self.execute(op, credential, command);
-        set_deadline(&self.connection, None)?;
+        set_deadline(&mut self.connection, None)?;
         result
     }
 
@@ -395,7 +395,7 @@ impl Database {
     }
 }
 
-fn set_deadline(connection: &Connection, deadline: Option<Instant>) -> Result<()> {
+fn set_deadline(connection: &mut Connection, deadline: Option<Instant>) -> Result<()> {
     match deadline {
         Some(deadline) => connection
             .progress_handler(PROGRESS_INTERVAL, Some(move || Instant::now() >= deadline))?,

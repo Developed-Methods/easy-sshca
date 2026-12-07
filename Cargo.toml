@@ -13,7 +13,7 @@ base64 = "0.22"
 base32 = "0.5"
 clap = { version = "4.5", features = ["derive"] }
 comfy-table = { version = "8", default-features = false }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 fs2 = "0.4"
 hex = "0.4"
 home = "0.5"
@@ -21,13 +21,13 @@ humantime = "2"
 indoc = "2"
 libc = "0.2"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"] }
-p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 prost = "0.14"
 qrcode = { version = "0.14", default-features = false }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rpassword = "7.5.4"
 rcgen = "0.14"
-rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint", "hooks"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint", "hooks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -53,7 +53,7 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "getrandom"] }
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "getrandom"] }
 
 [profile.release]
 opt-level = "z"

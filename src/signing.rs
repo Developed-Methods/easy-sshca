@@ -21,7 +21,7 @@ use base64::{
 };
 use ed25519_dalek::Signer as _;
 use ml_dsa::{Keypair as _, MlDsa44, MlDsa87, MlDsaParams};
-use p384::ecdsa::signature::Verifier as _;
+use p384::{ecdsa::signature::Verifier as _, elliptic_curve::Generate as _};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
 use std::{fmt, str::FromStr};
@@ -423,7 +423,7 @@ impl KeyPair {
             Algorithm::MlDsa44Ed25519 => Self::from_secret(algorithm, &seeds[..])?,
             Algorithm::MlDsa87P384 => Self::mldsa87_p384(
                 &seeds[..MLDSA_SEED_BYTES],
-                p384::ecdsa::SigningKey::random(&mut OsRng),
+                p384::ecdsa::SigningKey::try_generate().map_err(|_| Error::internal())?,
             )?,
         };
         key.set_comment(comment);
@@ -434,7 +434,7 @@ impl KeyPair {
         let mut seed = ml_dsa::B32::try_from(mldsa_seed).map_err(|_| Error::internal())?;
         let mldsa = Box::new(ml_dsa::SigningKey::<MlDsa87>::from_seed(&seed));
         seed.zeroize();
-        let point = ecdsa.verifying_key().to_encoded_point(false);
+        let point = ecdsa.verifying_key().to_sec1_point(false);
         let mut key = Writer::with_capacity(MLDSA87_P384_PUBLIC_BYTES);
         key.bytes(&mldsa.verifying_key().encode());
         key.string(point.as_bytes());

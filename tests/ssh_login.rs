@@ -32,10 +32,13 @@ fn certificate_login_and_expiry() {
 /// Every pairing of CA and user key algorithms. Set `EASY_SSHCA_OPENSSH_DIR`
 /// to an OpenSSH 10.6 or later build directory (containing `sshd`,
 /// `sshd-session`, `sshd-auth` and `ssh`) unless the system OpenSSH supports
-/// ssh-mldsa44-ed25519.
+/// ssh-mldsa44-ed25519. Skipped when the OpenSSH under test does not.
 #[test]
-#[ignore = "requires OpenSSH 10.6 or later and a login-capable local account"]
+#[ignore = "requires /usr/sbin/sshd and a login-capable local account"]
 fn mldsa44_ed25519_certificate_login_and_expiry() {
+    if !OpenSsh::find().supports(Algorithm::MlDsa44Ed25519) {
+        return;
+    }
     for ca in [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519] {
         for user in [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519] {
             if (ca, user) != (Algorithm::Ed25519, Algorithm::Ed25519) {
@@ -46,10 +49,14 @@ fn mldsa44_ed25519_certificate_login_and_expiry() {
 }
 
 /// Every pairing with ssh-mldsa87-p384. Set `EASY_SSHCA_OPENSSH_DIR` to an
-/// OpenSSH build from after 10.6 that supports it.
+/// OpenSSH build from after 10.6 that supports it. Skipped when the OpenSSH
+/// under test does not.
 #[test]
-#[ignore = "requires an OpenSSH build with ssh-mldsa87-p384 and a login-capable local account"]
+#[ignore = "requires /usr/sbin/sshd and a login-capable local account"]
 fn mldsa87_p384_certificate_login_and_expiry() {
+    if !OpenSsh::find().supports(Algorithm::MlDsa87P384) {
+        return;
+    }
     for ca in Algorithm::ALL {
         for user in Algorithm::ALL {
             if ca == Algorithm::MlDsa87P384 || user == Algorithm::MlDsa87P384 {
@@ -88,6 +95,26 @@ impl OpenSsh {
                 config: String::new(),
             },
         }
+    }
+
+    /// Whether this OpenSSH supports a key type, per `ssh -Q key`. Prints a
+    /// skip notice when it does not.
+    fn supports(&self, algorithm: Algorithm) -> bool {
+        let output = Process::new(&self.ssh)
+            .args(["-Q", "key"])
+            .output()
+            .expect("cannot run ssh -Q key");
+        let supported = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == algorithm.ssh_name());
+        if !supported {
+            eprintln!(
+                "skipping {algorithm} logins: {} does not support {}",
+                self.ssh.display(),
+                algorithm.ssh_name()
+            );
+        }
+        supported
     }
 }
 
