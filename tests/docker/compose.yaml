@@ -1,5 +1,5 @@
-# Docker integration test environment. Run tests/docker/run.sh rather than
-# using this file directly.
+# Docker integration test environment for tests/docker.rs. Run it with
+# `cargo test --test docker -- --ignored` rather than using this file directly.
 name: ${COMPOSE_PROJECT_NAME:-easy-sshca-it}
 
 x-pq: &pq

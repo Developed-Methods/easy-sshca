@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Images for the Docker integration tests. See tests/docker/run.sh.
+# Images for the Docker integration tests in tests/docker.rs.
 #
 # Targets:
 #   pq     easy-sshca and an OpenSSH development build that supports

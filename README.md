@@ -369,14 +369,13 @@ When the 10,000-bucket table fills, new buckets replace the oldest buckets.
 
 ## Docker integration tests
 
-`tests/docker/run.sh` runs the CA, the CLI and real SSH hosts in Docker containers:
+`tests/docker.rs` runs the CA, the CLI and real SSH hosts in Docker containers. The tests need Docker with Compose v2, so they are ignored by default:
 
 ```sh
-tests/docker/run.sh          # build, run every scenario, and clean up
-tests/docker/run.sh --keep   # leave the containers running for debugging
+cargo test --test docker -- --ignored
 ```
 
-It needs Docker with Compose v2. The environment has these containers:
+Each test builds the images if needed, starts its own environment, and removes it afterwards. Set `EASY_SSHCA_DOCKER_KEEP=1` to leave the containers running for debugging. Each environment has these containers:
 
 - `ca` runs the server.
 - `client` runs the admin and user CLI and the SSH client.
