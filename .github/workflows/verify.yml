@@ -39,3 +39,10 @@ jobs:
           fi
           cargo audit
           cargo deny check licenses bans sources
+
+  docker-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run Docker integration tests
+        run: tests/docker/run.sh

@@ -1,0 +1,10 @@
+# SSH client defaults for the Docker integration tests.
+Host *
+    BatchMode yes
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+    ConnectTimeout 5
+    # OpenSSH does not offer ssh-mldsa87-p384 certificates by default.
+    PubkeyAcceptedAlgorithms +ssh-mldsa87-p384-cert

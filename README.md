@@ -366,3 +366,39 @@ Export audit events before eviction if you need longer retention.
 
 Rate limits group IPv6 sources by /64. IPv4-mapped addresses share limits with their IPv4 equivalents.
 When the 10,000-bucket table fills, new buckets replace the oldest buckets.
+
+## Docker integration tests
+
+`tests/docker/run.sh` runs the CA, the CLI and real SSH hosts in Docker containers:
+
+```sh
+tests/docker/run.sh          # build, run every scenario, and clean up
+tests/docker/run.sh --keep   # leave the containers running for debugging
+```
+
+It needs Docker with Compose v2. The environment has these containers:
+
+- `ca` runs the server.
+- `client` runs the admin and user CLI and the SSH client.
+- `host-pq` runs an OpenSSH development build with `mldsa87-p384` enabled.
+- `host-stock` runs Debian's OpenSSH 10.0, which has no post-quantum key types.
+
+Hosts fetch their `TrustedUserCAKeys` from `ca.pub`, as a cron job would.
+
+The basic scenarios cover:
+
+- signing and logging in
+- principal enforcement and host CA trust
+- zone grants
+- certificate expiry
+- token removal
+- CA import
+- unlocking after a restart
+
+The migration scenarios cover:
+
+- `ed25519` to `mldsa44-ed25519` while hosts trust both keys
+- an aborted migration
+- `mldsa44-ed25519` to `mldsa87-p384`
+
+They also check that hosts refuse retired keys after refreshing, and that OpenSSH 10.0 refuses post-quantum CA signatures.
