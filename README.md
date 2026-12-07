@@ -369,35 +369,29 @@ When the 10,000-bucket table fills, new buckets replace the oldest buckets.
 
 ## Docker integration tests
 
-`tests/docker.rs` runs the CA, the CLI and real SSH hosts in Docker containers. The tests need Docker with Compose v2, so they are ignored by default:
+`tests/docker.rs` runs the CA, the CLI and real SSH hosts in Docker containers. The tests start the containers themselves with [testcontainers](https://crates.io/crates/testcontainers), so they need only Docker. They are ignored by default:
 
 ```sh
 cargo test --test docker -- --ignored
 ```
 
-Each test builds the images if needed, starts its own environment, and removes it afterwards. Set `EASY_SSHCA_DOCKER_KEEP=1` to leave the containers running for debugging. Each environment has these containers:
+The first run builds two images from `tests/docker`, which takes a few minutes because one of them compiles OpenSSH. Later runs reuse them until those files change. Every container gets the `easy-sshca` binary that Cargo built for the test run, so code changes need no image rebuild.
+
+Each test starts its own containers on its own Docker network, and removes them afterwards. Set `TESTCONTAINERS_COMMAND=keep` to leave them running for debugging. When a test fails, it prints the end of the server and host logs. A test can start these containers:
 
 - `ca` runs the server.
 - `client` runs the admin and user CLI and the SSH client.
 - `host-pq` runs an OpenSSH development build with `mldsa87-p384` enabled.
+- `host-pq-default` runs the same build with OpenSSH's default algorithms, which leave out `mldsa87-p384`.
 - `host-stock` runs Debian's OpenSSH 10.0, which has no post-quantum key types.
 
 Hosts fetch their `TrustedUserCAKeys` from `ca.pub`, as a cron job would.
 
-The basic scenarios cover:
+The tests cover:
 
-- signing and logging in
-- principal enforcement and host CA trust
-- zone grants
-- certificate expiry
-- token removal
-- CA import
-- unlocking after a restart
-
-The migration scenarios cover:
-
-- `ed25519` to `mldsa44-ed25519` while hosts trust both keys
-- an aborted migration
-- `mldsa44-ed25519` to `mldsa87-p384`
-
-They also check that hosts refuse retired keys after refreshing, and that OpenSSH 10.0 refuses post-quantum CA signatures.
+- `signing_and_login`: each user key type on each host, principals, host CA trust, zone grants and certificate expiry.
+- `ca_algorithms_and_import`: which hosts accept each CA algorithm, hosts that trust several zones, and importing an `ssh-keygen` CA.
+- `duration_limits`: certificate lifetimes capped by the zone, user and access token limits.
+- `revocation_and_restart`: removed access tokens, deactivated users and zones, revoked grants, removed zones, and unlocking after a restart.
+- `totp_protected_signing`: TOTP enrollment, and wrong, missing and replayed codes.
+- `ca_migration`: `ed25519` to `mldsa44-ed25519` while hosts trust both keys, an aborted migration, then `mldsa44-ed25519` to `mldsa87-p384`. Hosts refuse retired keys after refreshing, and hosts that cannot verify the new CA refuse its certificates.
