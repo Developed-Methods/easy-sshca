@@ -7,7 +7,7 @@ use crate::{
     protocol::{self, Command, ErrorDetail, Operation, Reply},
     signing::{Algorithm, KeyPair},
     storage,
-    terminal::{read_secret, read_totp},
+    terminal::{read_private_key_stdin, read_secret, read_totp},
 };
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
@@ -76,7 +76,7 @@ pub enum Action {
             short = 't',
             value_enum,
             default_value_t = Algorithm::Ed25519,
-            help = "Key algorithm; mldsa44-ed25519 requires OpenSSH 10.6 or later"
+            help = "Key algorithm; mldsa44-ed25519 requires OpenSSH 10.6 or later, and mldsa87-p384 a newer OpenSSH"
         )]
         algorithm: Algorithm,
     },
@@ -313,7 +313,7 @@ pub enum Zone {
             long,
             value_enum,
             default_value_t = Algorithm::Ed25519,
-            help = "CA key algorithm; hosts need OpenSSH 10.6 or later to trust mldsa44-ed25519 CAs"
+            help = "CA key algorithm; hosts need OpenSSH 10.6 or later to trust mldsa44-ed25519 CAs, and a newer OpenSSH for mldsa87-p384"
         )]
         algorithm: Algorithm,
     },
@@ -336,7 +336,7 @@ pub enum Zone {
     Remove {
         name: String,
     },
-    /// Move a zone to a new CA key, for example from ed25519 to mldsa44-ed25519.
+    /// Move a zone to a new CA key, for example from ed25519 to mldsa87-p384.
     Migrate {
         #[command(subcommand)]
         command: ZoneMigration,
@@ -365,7 +365,7 @@ pub struct ImportKeySource {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Read an unencrypted ed25519 or mldsa44-ed25519 OpenSSH private key (use - for stdin)"
+        help = "Read an unencrypted ed25519, mldsa44-ed25519 or mldsa87-p384 OpenSSH private key (use - for stdin)"
     )]
     file: Option<PathBuf>,
     #[arg(long, help = "Read the private key from stdin")]
@@ -380,7 +380,7 @@ impl ImportKeySource {
     fn read(&self) -> anyhow::Result<Zeroizing<String>> {
         match &self.file {
             Some(path) if !self.uses_stdin() => Ok(Zeroizing::new(config::secure_read(path)?)),
-            _ => Ok(read_secret(true, "")?),
+            _ => Ok(read_private_key_stdin()?),
         }
     }
 }
@@ -1352,9 +1352,10 @@ pub fn certificate_path(public_key: &Path) -> anyhow::Result<PathBuf> {
 
 /// Find the single public key in an SSH directory.
 pub fn discover_key(ssh_dir: &Path) -> anyhow::Result<PathBuf> {
-    const CANDIDATES: [&str; 7] = [
+    const CANDIDATES: [&str; 8] = [
         "id_ed25519.pub",
         "id_mldsa44_ed25519.pub",
+        "id_mldsa87_p384.pub",
         "id_ecdsa.pub",
         "id_rsa.pub",
         "id_dsa.pub",

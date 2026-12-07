@@ -45,6 +45,20 @@ fn mldsa44_ed25519_certificate_login_and_expiry() {
     }
 }
 
+/// Every pairing with ssh-mldsa87-p384. Set `EASY_SSHCA_OPENSSH_DIR` to an
+/// OpenSSH build from after 10.6 that supports it.
+#[test]
+#[ignore = "requires an OpenSSH build with ssh-mldsa87-p384 and a login-capable local account"]
+fn mldsa87_p384_certificate_login_and_expiry() {
+    for ca in Algorithm::ALL {
+        for user in Algorithm::ALL {
+            if ca == Algorithm::MlDsa87P384 || user == Algorithm::MlDsa87P384 {
+                login_and_expiry(ca, user);
+            }
+        }
+    }
+}
+
 /// The OpenSSH programs to test against.
 struct OpenSsh {
     sshd: PathBuf,
@@ -175,7 +189,20 @@ fn login_and_expiry(ca_algorithm: Algorithm, user_algorithm: Algorithm) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    std::fs::write(root.join("sshd_config"),format!("ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nPidFile {}\nTrustedUserCAKeys {}\nAuthorizedKeysFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\nAllowUsers {username}\n{}",root.join("host").display(),root.join("sshd.pid").display(),root.join("ca.pub").display(),openssh.config)).unwrap();
+    // OpenSSH does not enable ssh-mldsa87-p384 by default: hosts must allow
+    // it as a CA signature algorithm and as a user key type, and clients must
+    // offer it.
+    let mut sshd_algorithms = String::new();
+    let mut client_algorithms = Vec::new();
+    if ca_algorithm == Algorithm::MlDsa87P384 {
+        sshd_algorithms.push_str("CASignatureAlgorithms +ssh-mldsa87-p384\n");
+    }
+    if user_algorithm == Algorithm::MlDsa87P384 {
+        sshd_algorithms.push_str("PubkeyAcceptedAlgorithms +ssh-mldsa87-p384-cert\n");
+        client_algorithms.extend(["-o", "PubkeyAcceptedAlgorithms=+ssh-mldsa87-p384-cert"]);
+    }
+    let config = format!("{}{sshd_algorithms}", openssh.config);
+    std::fs::write(root.join("sshd_config"),format!("ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nPidFile {}\nTrustedUserCAKeys {}\nAuthorizedKeysFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\nAllowUsers {username}\n{}",root.join("host").display(),root.join("sshd.pid").display(),root.join("ca.pub").display(),config)).unwrap();
     let mut daemon = Daemon(
         Process::new(&openssh.sshd)
             .args(["-D", "-e", "-f"])
@@ -214,8 +241,9 @@ fn login_and_expiry(ca_algorithm: Algorithm, user_algorithm: Algorithm) {
                 "ConnectTimeout=3",
                 "-p",
                 &port.to_string(),
-                "-i",
             ])
+            .args(&client_algorithms)
+            .arg("-i")
             .arg(root.join("client"))
             .arg(format!("{username}@127.0.0.1"))
             .arg("true")

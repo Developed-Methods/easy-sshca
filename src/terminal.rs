@@ -2,9 +2,17 @@ use std::io::{self, Read};
 use zeroize::Zeroizing;
 
 const MAX_SECRET_BYTES: usize = 4096;
+/// OpenSSH private keys are larger than other secrets: an unencrypted
+/// mldsa87-p384 key is about 7.7 KB.
+const MAX_PRIVATE_KEY_BYTES: usize = 16384;
 
 pub(crate) fn read_secret(stdin: bool, prompt: &str) -> io::Result<Zeroizing<String>> {
     read_input(stdin, prompt, false)
+}
+
+/// Read an OpenSSH private key from stdin.
+pub(crate) fn read_private_key_stdin() -> io::Result<Zeroizing<String>> {
+    read_stdin_limited(io::stdin(), MAX_PRIVATE_KEY_BYTES)
 }
 
 pub(crate) fn read_totp(stdin: bool, prompt: &str) -> io::Result<Zeroizing<String>> {
@@ -65,14 +73,16 @@ impl Drop for DeferredInterrupt {
 }
 
 fn read_stdin(reader: impl Read) -> io::Result<Zeroizing<String>> {
+    read_stdin_limited(reader, MAX_SECRET_BYTES)
+}
+
+fn read_stdin_limited(reader: impl Read, limit: usize) -> io::Result<Zeroizing<String>> {
     let mut value = Zeroizing::new(String::new());
-    reader
-        .take(MAX_SECRET_BYTES as u64 + 1)
-        .read_to_string(&mut value)?;
-    if value.len() > MAX_SECRET_BYTES {
+    reader.take(limit as u64 + 1).read_to_string(&mut value)?;
+    if value.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "secret input exceeds 4096 bytes",
+            format!("secret input exceeds {limit} bytes"),
         ));
     }
     let len = value.trim_end_matches(['\r', '\n']).len();

@@ -606,6 +606,7 @@ dependencies = [
  "indoc",
  "libc",
  "ml-dsa",
+ "p384",
  "prost",
  "protoc-bin-vendored",
  "qrcode",

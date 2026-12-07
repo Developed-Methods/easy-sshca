@@ -41,7 +41,7 @@ Do not combine `--config -` with other stdin inputs, including `--totp-stdin`, `
 
 ### 2. Generate an SSH key
 
-The CA signs `ed25519` and `mldsa44-ed25519` keys. If you already have one, skip this step and use it.
+The CA signs `ed25519`, `mldsa44-ed25519` and `mldsa87-p384` keys. If you already have one, skip this step and use it.
 
 To make a new key:
 
@@ -61,12 +61,16 @@ easy-sshca gen-key --type mldsa44-ed25519
 
 This writes `~/.ssh/id_mldsa44_ed25519` and `~/.ssh/id_mldsa44_ed25519.pub`. The key combines ML-DSA-44 and Ed25519 signatures. Both your OpenSSH client and the hosts need OpenSSH 10.6 or later to use it.
 
+For the stronger composite, pass `--type mldsa87-p384`. It writes `~/.ssh/id_mldsa87_p384` and combines ML-DSA-87 with ECDSA P-384 signatures. No OpenSSH release supports it yet. It is in the OpenSSH development tree after 10.6, where it is off by default; see [Enabling mldsa87-p384 in OpenSSH](#enabling-mldsa87-p384-in-openssh).
+
 `ssh-keygen` works too, and it can protect the private key with a passphrase:
 
 ```sh
 ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
 # Or, with OpenSSH 10.6 or later:
 ssh-keygen -t mldsa44-ed25519 -f ~/.ssh/id_mldsa44_ed25519
+# Or, with an OpenSSH build that supports it:
+ssh-keygen -t mldsa87-p384 -f ~/.ssh/id_mldsa87_p384
 ```
 
 Note: a passphrase never reaches the CA. Signing reads the public key only.
@@ -230,7 +234,7 @@ A zone owns one CA key. Create one called `production`:
 easy-sshca --config ./my-ca/admin.yaml admin zone add production --max-duration 1d
 ```
 
-The CA key is `ed25519` by default. For a post-quantum CA key, add `--algorithm mldsa44-ed25519`. Every host in the zone needs OpenSSH 10.6 or later to trust it. A zone with either CA algorithm can sign either kind of user key.
+The CA key is `ed25519` by default. For a post-quantum CA key, add `--algorithm mldsa44-ed25519` or `--algorithm mldsa87-p384`. Every host in the zone needs OpenSSH 10.6 or later to trust an `mldsa44-ed25519` CA. An `mldsa87-p384` CA needs an OpenSSH build that supports it, with the algorithm enabled; see [Enabling mldsa87-p384 in OpenSSH](#enabling-mldsa87-p384-in-openssh). A zone with any CA algorithm can sign every supported kind of user key.
 
 Print the zone's CA public key:
 
@@ -269,7 +273,7 @@ Delete your copy after delivery. To revoke a leaked token, run `admin access-tok
 
 ## Importing an existing CA
 
-To reuse an existing `ed25519` or `mldsa44-ed25519` SSH CA, import its unencrypted OpenSSH private key instead of running `zone add`:
+To reuse an existing `ed25519`, `mldsa44-ed25519` or `mldsa87-p384` SSH CA, import its unencrypted OpenSSH private key instead of running `zone add`:
 
 ```sh
 easy-sshca --config ./my-ca/admin.yaml admin zone import production --file ./existing_ca
@@ -285,11 +289,14 @@ Remove a zone and revoke all of its user grants with `easy-sshca --config ./my-c
 
 Before importing, inventory every host that already trusts the CA. Treat those hosts as part of the zone's access scope. OpenSSH enforces CA trust and principals, not this application's zone names. Use a fresh CA key when hosts require separate access scopes.
 
-## Migrating a zone to mldsa44-ed25519
+## Migrating a zone to a post-quantum CA key
 
-An existing zone can move from its `ed25519` CA key to a new `mldsa44-ed25519` CA key without breaking logins. A certificate carries one CA signature, so every host must trust the new key before the CA signs with it. The migration has two steps.
+An existing zone can move from its `ed25519` CA key to a new `mldsa44-ed25519` or `mldsa87-p384` CA key without breaking logins. A certificate carries one CA signature, so every host must trust the new key before the CA signs with it. The migration has two steps.
 
-Before you start, upgrade every host in the zone to OpenSSH 10.6 or later. Older versions cannot verify `mldsa44-ed25519` signatures.
+Before you start, make sure every host in the zone can verify the new algorithm:
+
+- `mldsa44-ed25519` needs OpenSSH 10.6 or later.
+- `mldsa87-p384` needs an OpenSSH build that supports it, with the algorithm enabled. See [Enabling mldsa87-p384 in OpenSSH](#enabling-mldsa87-p384-in-openssh).
 
 ### 1. Start the migration
 
@@ -297,7 +304,7 @@ Before you start, upgrade every host in the zone to OpenSSH 10.6 or later. Older
 easy-sshca --config ./my-ca/admin.yaml admin zone migrate start production
 ```
 
-This generates a pending `mldsa44-ed25519` CA key. The zone keeps signing with its current key.
+This generates a pending `mldsa44-ed25519` CA key. The zone keeps signing with its current key. For an `mldsa87-p384` key, add `--algorithm mldsa87-p384`.
 
 While the migration is pending, `pub-key production` prints both keys, with the new one marked `(pending migration)`. `https://ca.example.com:9444/zones/production/ca.pub` serves both keys, one per line. `admin zone list` shows the pending algorithm under `Migrating to`.
 
@@ -319,9 +326,33 @@ The zone now signs with the new key, and the old key is retired. Certificates si
 
 To cancel before finishing, run `admin zone migrate abort production`. The zone keeps its current key and discards the pending one.
 
-Retired and discarded keys can never be imported again. Removing a zone also discards its pending key. Users do not need to change anything: a `mldsa44-ed25519` CA signs `ed25519` user keys too.
+Retired and discarded keys can never be imported again. Removing a zone also discards its pending key. Users do not need to change anything: a post-quantum CA signs `ed25519` user keys too.
 
-`migrate start` takes `--algorithm`, which defaults to `mldsa44-ed25519`. Pass `--algorithm ed25519` to rotate to a fresh `ed25519` key the same way.
+`migrate start` takes `--algorithm`, which defaults to `mldsa44-ed25519`. Pass `--algorithm ed25519` to rotate to a fresh `ed25519` key the same way. A zone can also migrate again later, for example from `mldsa44-ed25519` to `mldsa87-p384`.
+
+## Enabling mldsa87-p384 in OpenSSH
+
+`ssh-mldsa87-p384` combines ML-DSA-87 with ECDSA P-384. It is in the OpenSSH development tree after 10.6, which builds it only with OpenSSL. No OpenSSH release includes it yet, and OpenSSH does not enable it by default.
+
+On each host with an `mldsa87-p384` zone CA, allow it as a CA signature algorithm in `sshd_config`:
+
+```
+CASignatureAlgorithms +ssh-mldsa87-p384
+```
+
+If users have `mldsa87-p384` keys, each host must also accept their certificates in `sshd_config`:
+
+```
+PubkeyAcceptedAlgorithms +ssh-mldsa87-p384-cert
+```
+
+Each user's client must also offer them, in `~/.ssh/config`:
+
+```
+PubkeyAcceptedAlgorithms +ssh-mldsa87-p384-cert
+```
+
+`ssh-keygen -Y verify` does not accept `mldsa87-p384` CAs yet. Its list of CA algorithms is fixed and cannot be changed in configuration.
 
 ### Metrics and audit retention
 

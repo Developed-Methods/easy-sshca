@@ -1,15 +1,18 @@
 //! SSH keys and user certificate issuance.
 //!
-//! Two key algorithms are supported, for both zone CA keys and user keys:
+//! Three key algorithms are supported, for both zone CA keys and user keys:
 //!
 //! - `ssh-ed25519`
-//! - `ssh-mldsa44-ed25519`, the ML-DSA-44 and Ed25519 composite from
-//!   draft-miller-sshm-mldsa44-ed25519-composite-sigs, as implemented by
-//!   OpenSSH 10.6. Its certificate type is `ssh-mldsa44-ed25519-cert`.
+//! - `ssh-mldsa44-ed25519`, the ML-DSA-44 and Ed25519 composite, as
+//!   implemented by OpenSSH 10.6. Its certificate type is
+//!   `ssh-mldsa44-ed25519-cert`.
+//! - `ssh-mldsa87-p384`, the ML-DSA-87 and ECDSA P-384 composite, as
+//!   implemented by the OpenSSH development tree after 10.6. Its certificate
+//!   type is `ssh-mldsa87-p384-cert`.
 //!
-//! Keys, signatures and certificates are encoded here rather than through
-//! `ssh-key`, which cannot represent algorithm names without an `@domain`
-//! suffix.
+//! Both composites follow draft-ietf-sshm-composite-sigs. Keys, signatures
+//! and certificates are encoded here rather than through `ssh-key`, which
+//! cannot represent algorithm names without an `@domain` suffix.
 
 use crate::error::{Error, Result};
 use base64::{
@@ -17,13 +20,16 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use ed25519_dalek::Signer as _;
-use ml_dsa::{Keypair as _, MlDsa44};
+use ml_dsa::{Keypair as _, MlDsa44, MlDsa87, MlDsaParams};
+use p384::ecdsa::signature::Verifier as _;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
 use std::{fmt, str::FromStr};
 use zeroize::{Zeroize, Zeroizing};
 
-const MAX_KEY_PEM_BYTES: usize = 8192;
+/// An unencrypted mldsa87-p384 private key file is about 7.7 KB before its
+/// comment.
+const MAX_KEY_PEM_BYTES: usize = 16384;
 const MAX_PUBLIC_KEY_BYTES: usize = 8192;
 /// Backdate certificates to tolerate clock skew between the CA and hosts.
 const VALIDITY_SKEW_SECS: u64 = 300;
@@ -46,12 +52,26 @@ const ED25519_KEY_BYTES: usize = 32;
 const ED25519_SIG_BYTES: usize = 64;
 const MLDSA44_PUBLIC_BYTES: usize = 1312;
 const MLDSA44_SIG_BYTES: usize = 2420;
-const MLDSA44_SEED_BYTES: usize = 32;
-const COMPOSITE_PUBLIC_BYTES: usize = MLDSA44_PUBLIC_BYTES + ED25519_KEY_BYTES;
-const COMPOSITE_SECRET_BYTES: usize = MLDSA44_SEED_BYTES + ED25519_KEY_BYTES;
-const COMPOSITE_SIG_BYTES: usize = MLDSA44_SIG_BYTES + ED25519_SIG_BYTES;
+const MLDSA87_PUBLIC_BYTES: usize = 2592;
+const MLDSA87_SIG_BYTES: usize = 4627;
+const MLDSA_SEED_BYTES: usize = 32;
+/// An uncompressed SEC1 point: 0x04, then x and y.
+const P384_POINT_BYTES: usize = 97;
+const P384_SCALAR_BYTES: usize = 48;
+/// The largest SSH mpint encoding of a P-384 scalar: a leading zero byte and
+/// 48 value bytes, after the 4-byte length.
+const P384_MPINT_MAX_BYTES: usize = 4 + 1 + P384_SCALAR_BYTES;
+const MLDSA44_ED25519_PUBLIC_BYTES: usize = MLDSA44_PUBLIC_BYTES + ED25519_KEY_BYTES;
+const MLDSA44_ED25519_SECRET_BYTES: usize = MLDSA_SEED_BYTES + ED25519_KEY_BYTES;
+const MLDSA44_ED25519_SIG_BYTES: usize = MLDSA44_SIG_BYTES + ED25519_SIG_BYTES;
+/// ML-DSA-87 public key, then the P-384 point as an SSH string.
+const MLDSA87_P384_PUBLIC_BYTES: usize = MLDSA87_PUBLIC_BYTES + 4 + P384_POINT_BYTES;
+const MLDSA87_P384_MAX_SIG_BYTES: usize = MLDSA87_SIG_BYTES + 2 * P384_MPINT_MAX_BYTES;
+/// Large enough for the OpenSSH private key material of every algorithm.
+const MAX_SECRET_BYTES: usize = MLDSA_SEED_BYTES + P384_MPINT_MAX_BYTES;
 const COMPOSITE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
-const COMPOSITE_LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+const MLDSA44_ED25519_LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+const MLDSA87_P384_LABEL: &[u8] = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
 
 /// A supported SSH key algorithm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
@@ -61,14 +81,23 @@ pub enum Algorithm {
     Ed25519,
     #[value(name = "mldsa44-ed25519")]
     MlDsa44Ed25519,
+    #[value(name = "mldsa87-p384")]
+    MlDsa87P384,
 }
 
 impl Algorithm {
+    pub const ALL: [Algorithm; 3] = [
+        Algorithm::Ed25519,
+        Algorithm::MlDsa44Ed25519,
+        Algorithm::MlDsa87P384,
+    ];
+
     /// The short name used on the command line and in the API.
     pub fn name(self) -> &'static str {
         match self {
             Algorithm::Ed25519 => "ed25519",
             Algorithm::MlDsa44Ed25519 => "mldsa44-ed25519",
+            Algorithm::MlDsa87P384 => "mldsa87-p384",
         }
     }
 
@@ -77,6 +106,7 @@ impl Algorithm {
         match self {
             Algorithm::Ed25519 => "ssh-ed25519",
             Algorithm::MlDsa44Ed25519 => "ssh-mldsa44-ed25519",
+            Algorithm::MlDsa87P384 => "ssh-mldsa87-p384",
         }
     }
 
@@ -85,6 +115,7 @@ impl Algorithm {
         match self {
             Algorithm::Ed25519 => "ssh-ed25519-cert-v01@openssh.com",
             Algorithm::MlDsa44Ed25519 => "ssh-mldsa44-ed25519-cert",
+            Algorithm::MlDsa87P384 => "ssh-mldsa87-p384-cert",
         }
     }
 
@@ -93,24 +124,25 @@ impl Algorithm {
         match self {
             Algorithm::Ed25519 => "id_ed25519",
             Algorithm::MlDsa44Ed25519 => "id_mldsa44_ed25519",
+            Algorithm::MlDsa87P384 => "id_mldsa87_p384",
         }
     }
 
     fn public_key_bytes(self) -> usize {
         match self {
             Algorithm::Ed25519 => ED25519_KEY_BYTES,
-            Algorithm::MlDsa44Ed25519 => COMPOSITE_PUBLIC_BYTES,
+            Algorithm::MlDsa44Ed25519 => MLDSA44_ED25519_PUBLIC_BYTES,
+            Algorithm::MlDsa87P384 => MLDSA87_P384_PUBLIC_BYTES,
         }
     }
 
     fn from_ssh_name(name: &[u8]) -> Result<Self> {
-        match name {
-            b"ssh-ed25519" => Ok(Algorithm::Ed25519),
-            b"ssh-mldsa44-ed25519" => Ok(Algorithm::MlDsa44Ed25519),
-            _ => Err(Error::input(
-                "only ed25519 and mldsa44-ed25519 keys are supported",
-            )),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.ssh_name().as_bytes() == name)
+            .ok_or_else(|| {
+                Error::input("only ed25519, mldsa44-ed25519 and mldsa87-p384 keys are supported")
+            })
     }
 
     /// The algorithm of an OpenSSH public key line, for display.
@@ -130,13 +162,15 @@ impl FromStr for Algorithm {
 
     /// Parse an API algorithm name; the empty string selects the default.
     fn from_str(name: &str) -> Result<Self> {
-        match name {
-            "" | "ed25519" => Ok(Algorithm::Ed25519),
-            "mldsa44-ed25519" => Ok(Algorithm::MlDsa44Ed25519),
-            _ => Err(Error::input(
-                "unknown key algorithm; use ed25519 or mldsa44-ed25519",
-            )),
+        if name.is_empty() {
+            return Ok(Algorithm::default());
         }
+        Self::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.name() == name)
+            .ok_or_else(|| {
+                Error::input("unknown key algorithm; use ed25519, mldsa44-ed25519 or mldsa87-p384")
+            })
     }
 }
 
@@ -180,9 +214,17 @@ impl PublicKey {
 
     fn read(reader: &mut Reader<'_>) -> Result<Self> {
         let algorithm = Algorithm::from_ssh_name(reader.string()?)?;
-        let key = reader.string()?;
+        Self::new(algorithm, reader.string()?)
+    }
+
+    /// Check the raw key bytes of `algorithm`: their length and, for
+    /// mldsa87-p384, the P-384 point.
+    fn new(algorithm: Algorithm, key: &[u8]) -> Result<Self> {
         if key.len() != algorithm.public_key_bytes() {
             return Err(Error::input("invalid public key length"));
+        }
+        if algorithm == Algorithm::MlDsa87P384 {
+            p384_point(key)?;
         }
         Ok(Self {
             algorithm,
@@ -237,24 +279,84 @@ impl PublicKey {
         match self.algorithm {
             Algorithm::Ed25519 => verify_ed25519(&self.key, message, signature),
             Algorithm::MlDsa44Ed25519 => {
-                if signature.len() != COMPOSITE_SIG_BYTES {
+                if signature.len() != MLDSA44_ED25519_SIG_BYTES {
                     return Err(invalid());
                 }
                 let (mldsa_key, ed25519_key) = self.key.split_at(MLDSA44_PUBLIC_BYTES);
                 let (mldsa_sig, ed25519_sig) = signature.split_at(MLDSA44_SIG_BYTES);
-                let m_prime = composite_message(message);
-                let encoded = ml_dsa::EncodedVerifyingKey::<MlDsa44>::try_from(mldsa_key)
-                    .map_err(|_| invalid())?;
-                let verifying = ml_dsa::VerifyingKey::<MlDsa44>::decode(&encoded);
-                let sig =
-                    ml_dsa::Signature::<MlDsa44>::try_from(mldsa_sig).map_err(|_| invalid())?;
-                if !verifying.verify_with_context(&m_prime, COMPOSITE_LABEL, &sig) {
-                    return Err(invalid());
-                }
+                let m_prime = composite_message(MLDSA44_ED25519_LABEL, message);
+                verify_mldsa::<MlDsa44>(mldsa_key, &m_prime, MLDSA44_ED25519_LABEL, mldsa_sig)?;
                 verify_ed25519(ed25519_key, &m_prime, ed25519_sig)
+            }
+            Algorithm::MlDsa87P384 => {
+                // ML-DSA-87 signature, then the ECDSA r and s as mpints.
+                let mut reader = Reader::new(signature);
+                let mldsa_sig = reader.bytes(MLDSA87_SIG_BYTES).map_err(|_| invalid())?;
+                let r = reader.p384_scalar().map_err(|_| invalid())?;
+                let s = reader.p384_scalar().map_err(|_| invalid())?;
+                reader.finish().map_err(|_| invalid())?;
+                let ecdsa_sig =
+                    p384::ecdsa::Signature::from_scalars(*r, *s).map_err(|_| invalid())?;
+                let m_prime = composite_message(MLDSA87_P384_LABEL, message);
+                let mldsa_key = &self.key[..MLDSA87_PUBLIC_BYTES];
+                verify_mldsa::<MlDsa87>(mldsa_key, &m_prime, MLDSA87_P384_LABEL, mldsa_sig)?;
+                // ECDSA over M' with SHA-384.
+                p384_point(&self.key)?
+                    .verify(&m_prime, &ecdsa_sig)
+                    .map_err(|_| invalid())
             }
         }
     }
+}
+
+/// The P-384 verifying key of an mldsa87-p384 public key: the point follows
+/// the ML-DSA-87 key as an SSH string and must be uncompressed.
+fn p384_point(key: &[u8]) -> Result<p384::ecdsa::VerifyingKey> {
+    let invalid = || Error::input("invalid mldsa87-p384 public key");
+    let mut reader = Reader::new(key.get(MLDSA87_PUBLIC_BYTES..).ok_or_else(invalid)?);
+    let point = reader.string().map_err(|_| invalid())?;
+    reader.finish().map_err(|_| invalid())?;
+    if point.len() != P384_POINT_BYTES || point[0] != 0x04 {
+        return Err(invalid());
+    }
+    p384::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(|_| invalid())
+}
+
+/// Verify a pure ML-DSA signature over `message` with `context`.
+fn verify_mldsa<P: MlDsaParams>(
+    key: &[u8],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let invalid = || Error::input("invalid signature");
+    let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(key).map_err(|_| invalid())?;
+    let verifying = ml_dsa::VerifyingKey::<P>::decode(&encoded);
+    let signature = ml_dsa::Signature::<P>::try_from(signature).map_err(|_| invalid())?;
+    if verifying.verify_with_context(message, context, &signature) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Sign `message` with pure, hedged ML-DSA.Sign (FIPS 204 Algorithm 2) and
+/// `context`: the message is prefixed with 0, len(ctx) and ctx.
+fn sign_mldsa<P: MlDsaParams>(
+    key: &ml_dsa::SigningKey<P>,
+    message: &[u8],
+    context: &[u8],
+) -> Result<Vec<u8>> {
+    let mut rnd = ml_dsa::B32::default();
+    OsRng
+        .try_fill_bytes(&mut rnd[..])
+        .map_err(|_| Error::internal())?;
+    let context_length = u8::try_from(context.len()).map_err(|_| Error::internal())?;
+    let signature = key
+        .expanded_key()
+        .sign_internal(&[&[0, context_length], context, message], &rnd);
+    rnd.zeroize();
+    Ok(signature.encode().to_vec())
 }
 
 impl PartialEq for PublicKey {
@@ -282,10 +384,10 @@ fn verify_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
 
 /// The composite message M' that both component algorithms sign:
 /// `Prefix || Label || len(ctx) || ctx || SHA512(M)` with an empty context.
-fn composite_message(message: &[u8]) -> Vec<u8> {
-    let mut m_prime = Vec::with_capacity(COMPOSITE_PREFIX.len() + COMPOSITE_LABEL.len() + 65);
+fn composite_message(label: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut m_prime = Vec::with_capacity(COMPOSITE_PREFIX.len() + label.len() + 65);
     m_prime.extend_from_slice(COMPOSITE_PREFIX);
-    m_prime.extend_from_slice(COMPOSITE_LABEL);
+    m_prime.extend_from_slice(label);
     m_prime.push(0);
     m_prime.extend_from_slice(&Sha512::digest(message));
     m_prime
@@ -296,6 +398,10 @@ enum Secret {
     MlDsa44Ed25519 {
         mldsa: Box<ml_dsa::SigningKey<MlDsa44>>,
         ed25519: ed25519_dalek::SigningKey,
+    },
+    MlDsa87P384 {
+        mldsa: Box<ml_dsa::SigningKey<MlDsa87>>,
+        ecdsa: p384::ecdsa::SigningKey,
     },
 }
 
@@ -308,21 +414,39 @@ pub struct KeyPair {
 impl KeyPair {
     /// Generate a new key pair.
     pub fn generate(algorithm: Algorithm, comment: &str) -> Result<Self> {
-        let mut seeds = Zeroizing::new([0u8; COMPOSITE_SECRET_BYTES]);
+        let mut seeds = Zeroizing::new([0u8; MLDSA44_ED25519_SECRET_BYTES]);
         OsRng
             .try_fill_bytes(&mut *seeds)
             .map_err(|_| Error::internal())?;
-        let secret = match algorithm {
-            Algorithm::Ed25519 => &seeds[..ED25519_KEY_BYTES],
-            Algorithm::MlDsa44Ed25519 => &seeds[..],
+        let mut key = match algorithm {
+            Algorithm::Ed25519 => Self::from_secret(algorithm, &seeds[..ED25519_KEY_BYTES])?,
+            Algorithm::MlDsa44Ed25519 => Self::from_secret(algorithm, &seeds[..])?,
+            Algorithm::MlDsa87P384 => Self::mldsa87_p384(
+                &seeds[..MLDSA_SEED_BYTES],
+                p384::ecdsa::SigningKey::random(&mut OsRng),
+            )?,
         };
-        let mut key = Self::from_secret(algorithm, secret)?;
         key.set_comment(comment);
         Ok(key)
     }
 
+    fn mldsa87_p384(mldsa_seed: &[u8], ecdsa: p384::ecdsa::SigningKey) -> Result<Self> {
+        let mut seed = ml_dsa::B32::try_from(mldsa_seed).map_err(|_| Error::internal())?;
+        let mldsa = Box::new(ml_dsa::SigningKey::<MlDsa87>::from_seed(&seed));
+        seed.zeroize();
+        let point = ecdsa.verifying_key().to_encoded_point(false);
+        let mut key = Writer::with_capacity(MLDSA87_P384_PUBLIC_BYTES);
+        key.bytes(&mldsa.verifying_key().encode());
+        key.string(point.as_bytes());
+        Ok(Self {
+            secret: Secret::MlDsa87P384 { mldsa, ecdsa },
+            public: PublicKey::new(Algorithm::MlDsa87P384, &key.0)?,
+        })
+    }
+
     /// Build a key pair from the OpenSSH private key material: the Ed25519
-    /// seed, or the ML-DSA-44 seed followed by the Ed25519 seed.
+    /// seed; the ML-DSA-44 seed followed by the Ed25519 seed; or the
+    /// ML-DSA-87 seed followed by the P-384 private scalar as an mpint.
     fn from_secret(algorithm: Algorithm, secret: &[u8]) -> Result<Self> {
         let ed25519_key = |seed: &[u8]| -> Result<ed25519_dalek::SigningKey> {
             let mut seed: [u8; ED25519_KEY_BYTES] =
@@ -337,11 +461,20 @@ impl KeyPair {
                 let key = ed25519.verifying_key().to_bytes().to_vec();
                 (Secret::Ed25519(ed25519), key)
             }
+            Algorithm::MlDsa87P384 => {
+                let invalid = || Error::input("invalid mldsa87-p384 private key");
+                let mut reader = Reader::new(secret);
+                let mldsa_seed = reader.bytes(MLDSA_SEED_BYTES).map_err(|_| invalid())?;
+                let scalar = reader.p384_scalar().map_err(|_| invalid())?;
+                reader.finish().map_err(|_| invalid())?;
+                let ecdsa = p384::ecdsa::SigningKey::from_bytes(&scalar).map_err(|_| invalid())?;
+                return Self::mldsa87_p384(mldsa_seed, ecdsa);
+            }
             Algorithm::MlDsa44Ed25519 => {
-                if secret.len() != COMPOSITE_SECRET_BYTES {
+                if secret.len() != MLDSA44_ED25519_SECRET_BYTES {
                     return Err(Error::internal());
                 }
-                let (mldsa_seed, ed25519_seed) = secret.split_at(MLDSA44_SEED_BYTES);
+                let (mldsa_seed, ed25519_seed) = secret.split_at(MLDSA_SEED_BYTES);
                 let mut seed = ml_dsa::B32::try_from(mldsa_seed).map_err(|_| Error::internal())?;
                 let mldsa = Box::new(ml_dsa::SigningKey::<MlDsa44>::from_seed(&seed));
                 seed.zeroize();
@@ -365,11 +498,13 @@ impl KeyPair {
     pub fn from_openssh(pem: &str) -> Result<Self> {
         let invalid = || {
             Error::input(
-                "invalid OpenSSH private key; provide an unencrypted ed25519 or mldsa44-ed25519 private key",
+                "invalid OpenSSH private key; provide an unencrypted ed25519, mldsa44-ed25519 or mldsa87-p384 private key",
             )
         };
         if pem.len() > MAX_KEY_PEM_BYTES {
-            return Err(Error::input("private key input exceeds 8192 bytes"));
+            return Err(Error::input(format!(
+                "private key input exceeds {MAX_KEY_PEM_BYTES} bytes"
+            )));
         }
         let body = pem
             .trim()
@@ -427,7 +562,8 @@ impl KeyPair {
             {
                 &secret[..ED25519_KEY_BYTES]
             }
-            Algorithm::MlDsa44Ed25519 if secret.len() == COMPOSITE_SECRET_BYTES => secret,
+            Algorithm::MlDsa44Ed25519 if secret.len() == MLDSA44_ED25519_SECRET_BYTES => secret,
+            Algorithm::MlDsa87P384 => secret,
             _ => return Err(invalid()),
         };
         let mut key = Self::from_secret(public.algorithm, secret)?;
@@ -442,17 +578,22 @@ impl KeyPair {
 
     /// Serialize as an unencrypted OpenSSH private key.
     pub fn to_openssh(&self) -> Result<Zeroizing<String>> {
-        let mut secret = Zeroizing::new(Vec::with_capacity(COMPOSITE_SECRET_BYTES));
+        let mut secret = Writer::with_capacity(MAX_SECRET_BYTES);
         match &self.secret {
             Secret::Ed25519(key) => {
-                secret.extend_from_slice(key.as_bytes());
-                secret.extend_from_slice(&self.public.key);
+                secret.bytes(key.as_bytes());
+                secret.bytes(&self.public.key);
             }
             Secret::MlDsa44Ed25519 { mldsa, ed25519 } => {
-                secret.extend_from_slice(mldsa.as_seed());
-                secret.extend_from_slice(ed25519.as_bytes());
+                secret.bytes(mldsa.as_seed());
+                secret.bytes(ed25519.as_bytes());
+            }
+            Secret::MlDsa87P384 { mldsa, ecdsa } => {
+                secret.bytes(mldsa.as_seed());
+                secret.mpint(&Zeroizing::new(ecdsa.to_bytes()));
             }
         }
+        let secret = secret.0;
         let mut check = [0u8; 4];
         OsRng
             .try_fill_bytes(&mut check)
@@ -513,32 +654,30 @@ impl KeyPair {
 
     /// Produce an SSH signature blob: `string algorithm, string signature`.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let mut signature = Zeroizing::new(Vec::with_capacity(COMPOSITE_SIG_BYTES));
+        let mut signature = Writer::with_capacity(MLDSA87_P384_MAX_SIG_BYTES);
         match &self.secret {
             Secret::Ed25519(key) => {
-                signature.extend_from_slice(&key.sign(message).to_bytes());
+                signature.bytes(&key.sign(message).to_bytes());
             }
             Secret::MlDsa44Ed25519 { mldsa, ed25519 } => {
-                let m_prime = composite_message(message);
-                let mut rnd = ml_dsa::B32::default();
-                OsRng
-                    .try_fill_bytes(&mut rnd[..])
-                    .map_err(|_| Error::internal())?;
-                // ML-DSA.Sign (FIPS 204 Algorithm 2) with the label as the
-                // context: M' is prefixed with 0, len(ctx) and ctx.
-                let context_length =
-                    u8::try_from(COMPOSITE_LABEL.len()).map_err(|_| Error::internal())?;
-                let mldsa_signature = mldsa
-                    .expanded_key()
-                    .sign_internal(&[&[0, context_length], COMPOSITE_LABEL, &m_prime], &rnd);
-                rnd.zeroize();
-                signature.extend_from_slice(&mldsa_signature.encode());
-                signature.extend_from_slice(&ed25519.sign(&m_prime).to_bytes());
+                let m_prime = composite_message(MLDSA44_ED25519_LABEL, message);
+                signature.bytes(&sign_mldsa(mldsa, &m_prime, MLDSA44_ED25519_LABEL)?);
+                signature.bytes(&ed25519.sign(&m_prime).to_bytes());
+            }
+            Secret::MlDsa87P384 { mldsa, ecdsa } => {
+                let m_prime = composite_message(MLDSA87_P384_LABEL, message);
+                signature.bytes(&sign_mldsa(mldsa, &m_prime, MLDSA87_P384_LABEL)?);
+                // ECDSA over M' with SHA-384; r and s as mpints.
+                let ecdsa_signature: p384::ecdsa::Signature =
+                    ecdsa.try_sign(&m_prime).map_err(|_| Error::internal())?;
+                let (r, s) = ecdsa_signature.split_bytes();
+                signature.mpint(&r);
+                signature.mpint(&s);
             }
         }
         let mut blob = Writer::default();
         blob.string(self.public.algorithm.ssh_name().as_bytes());
-        blob.string(&signature);
+        blob.string(&signature.0);
         Ok(blob.0.to_vec())
     }
 }
@@ -629,24 +768,14 @@ pub fn verify_certificate(ca: &PublicKey, certificate: &str) -> Result<PublicKey
         .map_err(|_| invalid())?;
     let mut reader = Reader::new(&blob);
     let algorithm = match reader.string()? {
-        name if name == certificate_type.as_bytes() => {
-            [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519]
-                .into_iter()
-                .find(|algorithm| algorithm.certificate_type().as_bytes() == name)
-                .ok_or_else(invalid)?
-        }
+        name if name == certificate_type.as_bytes() => Algorithm::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.certificate_type().as_bytes() == name)
+            .ok_or_else(invalid)?,
         _ => return Err(invalid()),
     };
     reader.string()?;
-    let key = reader.string()?;
-    if key.len() != algorithm.public_key_bytes() {
-        return Err(invalid());
-    }
-    let key = PublicKey {
-        algorithm,
-        key: key.to_vec(),
-        comment: String::new(),
-    };
+    let key = PublicKey::new(algorithm, reader.string()?).map_err(|_| invalid())?;
     // serial, type, key id, principals, validity, options, extensions, reserved
     reader.u64()?;
     reader.u32()?;
@@ -703,6 +832,29 @@ impl<'a> Reader<'a> {
         self.bytes(len)
     }
 
+    /// A P-384 scalar encoded as a positive, minimal SSH mpint.
+    fn p384_scalar(&mut self) -> Result<Zeroizing<p384::FieldBytes>> {
+        let invalid = || Error::input("invalid P-384 scalar");
+        let value = match self.string()? {
+            // Zero is never a valid private key or signature value.
+            [] => return Err(invalid()),
+            // Negative.
+            [first, ..] if first & 0x80 != 0 => return Err(invalid()),
+            // A leading zero byte is only allowed before a set high bit.
+            [0, rest @ ..] => match rest {
+                [second, ..] if second & 0x80 != 0 => rest,
+                _ => return Err(invalid()),
+            },
+            value => value,
+        };
+        if value.len() > P384_SCALAR_BYTES {
+            return Err(invalid());
+        }
+        let mut scalar = Zeroizing::new(p384::FieldBytes::default());
+        scalar[P384_SCALAR_BYTES - value.len()..].copy_from_slice(value);
+        Ok(scalar)
+    }
+
     fn remaining(&self) -> usize {
         self.0.len()
     }
@@ -747,5 +899,21 @@ impl Writer {
         // Every SSH field written here is far below 4 GiB.
         self.u32(bytes.len() as u32);
         self.bytes(bytes);
+    }
+
+    /// An unsigned big-endian integer as a minimal SSH mpint, the way
+    /// OpenSSH writes ECDSA private keys and signature values.
+    fn mpint(&mut self, value: &[u8]) {
+        let start = value
+            .iter()
+            .position(|&byte| byte != 0)
+            .unwrap_or(value.len());
+        let value = &value[start..];
+        let pad = value.first().is_some_and(|&byte| byte & 0x80 != 0);
+        self.u32((value.len() + usize::from(pad)) as u32);
+        if pad {
+            self.bytes(&[0]);
+        }
+        self.bytes(value);
     }
 }
