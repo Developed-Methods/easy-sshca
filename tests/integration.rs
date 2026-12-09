@@ -1283,13 +1283,22 @@ async fn ca_import_accepts_files_and_stdin_without_logging_keys() {
     )
     .unwrap();
     let ca = easy_sshca::signing::generate("PRIVATE_KEY_COMMENT_CANARY").unwrap();
-    let pem = ca.to_openssh(ssh_key::LineEnding::LF).unwrap();
+    let pem = ca.to_openssh().unwrap();
     let file = s.dir.path().join("existing-ca");
     config::exclusive(&file, pem.as_bytes(), 0o600).unwrap();
-    let stdin_ca = easy_sshca::signing::generate("PRIVATE_KEY_COMMENT_CANARY").unwrap();
-    let stdin_pem = stdin_ca.to_openssh(ssh_key::LineEnding::LF).unwrap();
-    let dash_ca = easy_sshca::signing::generate("PRIVATE_KEY_COMMENT_CANARY").unwrap();
-    let dash_pem = dash_ca.to_openssh(ssh_key::LineEnding::LF).unwrap();
+    // The composite keys are larger than other secrets read from stdin.
+    let stdin_ca = easy_sshca::signing::KeyPair::generate(
+        easy_sshca::signing::Algorithm::MlDsa87P384,
+        "PRIVATE_KEY_COMMENT_CANARY",
+    )
+    .unwrap();
+    let stdin_pem = stdin_ca.to_openssh().unwrap();
+    let dash_ca = easy_sshca::signing::KeyPair::generate(
+        easy_sshca::signing::Algorithm::MlDsa44Ed25519,
+        "PRIVATE_KEY_COMMENT_CANARY",
+    )
+    .unwrap();
+    let dash_pem = dash_ca.to_openssh().unwrap();
     for (name, source, input) in [
         ("from-file", vec!["--file", file.to_str().unwrap()], None),
         ("from-stdin", vec!["--stdin"], Some(stdin_pem.as_str())),
@@ -1308,8 +1317,8 @@ async fn ca_import_accepts_files_and_stdin_without_logging_keys() {
             reply["result"]["resources"][0]["fingerprint"],
             easy_sshca::signing::import(input.unwrap_or(pem.as_str()))
                 .unwrap()
-                .fingerprint(ssh_key::HashAlg::Sha256)
-                .to_string()
+                .public_key()
+                .fingerprint()
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE_KEY_COMMENT_CANARY"));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_KEY_COMMENT_CANARY"));
@@ -1449,4 +1458,128 @@ async fn cli_uses_piped_yaml_and_json_config_with_connection_overrides() {
         assert_eq!(reply["result"]["state"], "LOCKED");
         assert!(!server.dir.path().join("-").exists());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_migrates_a_zone_to_mldsa44_ed25519() {
+    let s = Server::new().await;
+    s.unlock().await;
+    let user = s.user().await;
+    let admin_path = s.dir.path().join("migration-admin.yaml");
+    let user_path = s.dir.path().join("migration-user.yaml");
+    for (path, client) in [(&admin_path, &s.client), (&user_path, &user)] {
+        config::exclusive(
+            path,
+            serde_saphyr::to_string(client).unwrap().as_bytes(),
+            0o600,
+        )
+        .unwrap();
+    }
+    let run = |path: &PathBuf, args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_easy-sshca"))
+            .arg("--config")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let http = s.http();
+    let ca_pub = || async {
+        let response = http
+            .get(format!("{}/zones/production/ca.pub", s.https))
+            .send()
+            .await
+            .unwrap();
+        let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+        (response.text().await.unwrap(), etag)
+    };
+
+    // Users can hold mldsa44-ed25519 keys.
+    let key = s.dir.path().join("id_mldsa44_ed25519");
+    run(
+        &user_path,
+        &[
+            "gen-key",
+            "--type",
+            "mldsa44-ed25519",
+            "--file",
+            key.to_str().unwrap(),
+        ],
+    );
+    let public = format!("{}.pub", key.display());
+    assert!(
+        std::fs::read_to_string(&public)
+            .unwrap()
+            .starts_with("ssh-mldsa44-ed25519 ")
+    );
+    let sign = |force: bool| {
+        let mut args = vec![
+            "sign",
+            "production",
+            "--file",
+            public.as_str(),
+            "--duration",
+            "1h",
+        ];
+        if force {
+            args.push("--force");
+        }
+        run(&user_path, &args);
+        std::fs::read_to_string(format!("{}-cert.pub", key.display())).unwrap()
+    };
+    let certificate = sign(false);
+    assert!(certificate.starts_with("ssh-mldsa44-ed25519-cert "));
+
+    let (before, before_etag) = ca_pub().await;
+    assert_eq!(before.lines().count(), 1);
+    assert!(before.starts_with("ssh-ed25519 "));
+    let ed25519_ca = easy_sshca::signing::PublicKey::from_openssh(&before).unwrap();
+    easy_sshca::signing::verify_certificate(&ed25519_ca, &certificate).unwrap();
+
+    let started = run(
+        &admin_path,
+        &["admin", "zone", "migrate", "start", "production"],
+    );
+    assert!(started.contains("ssh-ed25519 "), "{started}");
+    assert!(started.contains("ssh-mldsa44-ed25519 "), "{started}");
+    assert!(started.contains("(pending migration)"), "{started}");
+    let table = run(&admin_path, &["admin", "zone", "list"]);
+    for value in ["Algorithm", "Migrating to", "ed25519", "mldsa44-ed25519"] {
+        assert!(table.contains(value), "missing {value}: {table}");
+    }
+    let pub_key = run(&user_path, &["pub-key", "production"]);
+    assert!(pub_key.contains("(pending migration)"), "{pub_key}");
+
+    // Hosts fetching ca.pub trust both keys during the migration.
+    let (during, during_etag) = ca_pub().await;
+    let lines: Vec<&str> = during.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], before.trim());
+    assert!(lines[1].starts_with("ssh-mldsa44-ed25519 "));
+    assert_ne!(during_etag, before_etag);
+    easy_sshca::signing::verify_certificate(&ed25519_ca, &sign(true)).unwrap();
+
+    run(
+        &admin_path,
+        &["admin", "zone", "migrate", "finish", "production"],
+    );
+    let (after, after_etag) = ca_pub().await;
+    assert_eq!(after.trim(), lines[1]);
+    assert_ne!(after_etag, during_etag);
+    let mldsa_ca = easy_sshca::signing::PublicKey::from_openssh(&after).unwrap();
+    easy_sshca::signing::verify_certificate(&mldsa_ca, &sign(true)).unwrap();
+    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_easy-sshca"))
+        .arg("--config")
+        .arg(&admin_path)
+        .args(["admin", "zone", "migrate", "abort", "production"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("no pending CA key"));
 }

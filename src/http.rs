@@ -60,7 +60,14 @@ async fn public_key(
         Ok(reply) => reply,
         Err(error) => return rejection(&error),
     };
-    let etag = format!("\"{}\"", reply.fingerprint);
+    // During a zone migration hosts trust both keys, so ca.pub lists both.
+    let mut keys = reply.public_key.clone();
+    let mut tag = reply.fingerprint.clone();
+    if !reply.migration_public_key.is_empty() {
+        keys = format!("{keys}\n{}", reply.migration_public_key);
+        tag = format!("{tag}+{}", reply.migration_fingerprint);
+    }
+    let etag = format!("\"{tag}\"");
     let cached = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -68,7 +75,7 @@ async fn public_key(
     let (status, body) = if cached {
         (StatusCode::NOT_MODIFIED, String::new())
     } else {
-        (StatusCode::OK, format!("{}\n", reply.public_key))
+        (StatusCode::OK, format!("{keys}\n"))
     };
     tracing::info!(
         status = status.as_u16(),

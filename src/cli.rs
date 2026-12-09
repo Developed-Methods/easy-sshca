@@ -5,8 +5,9 @@ use crate::{
     auth::{self, KeyKind},
     config::{self, ClientConfig},
     protocol::{self, Command, ErrorDetail, Operation, Reply},
+    signing::{Algorithm, KeyPair},
     storage,
-    terminal::{read_secret, read_totp},
+    terminal::{read_private_key_stdin, read_secret, read_totp},
 };
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
@@ -70,6 +71,14 @@ pub enum Action {
         file: Option<PathBuf>,
         #[arg(long, default_value = "easy-sshca")]
         comment: String,
+        #[arg(
+            long = "type",
+            short = 't',
+            value_enum,
+            default_value_t = Algorithm::Ed25519,
+            help = "Key algorithm; mldsa44-ed25519 requires OpenSSH 10.6 or later, and mldsa87-p384 a newer OpenSSH"
+        )]
+        algorithm: Algorithm,
     },
     PubKey {
         zone: Option<String>,
@@ -300,6 +309,13 @@ pub enum Zone {
         name: String,
         #[arg(long, default_value = "1d")]
         max_duration: String,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = Algorithm::Ed25519,
+            help = "CA key algorithm; hosts need OpenSSH 10.6 or later to trust mldsa44-ed25519 CAs, and a newer OpenSSH for mldsa87-p384"
+        )]
+        algorithm: Algorithm,
     },
     Import {
         name: String,
@@ -320,6 +336,27 @@ pub enum Zone {
     Remove {
         name: String,
     },
+    /// Move a zone to a new CA key, for example from ed25519 to mldsa87-p384.
+    Migrate {
+        #[command(subcommand)]
+        command: ZoneMigration,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ZoneMigration {
+    /// Add a pending CA key. pub-key and ca.pub publish it next to the
+    /// current key, which keeps signing until the migration finishes.
+    Start {
+        name: String,
+        #[arg(long, value_enum, default_value_t = Algorithm::MlDsa44Ed25519)]
+        algorithm: Algorithm,
+    },
+    /// Sign with the pending key from now on and retire the current key.
+    /// Every host must trust the pending key first.
+    Finish { name: String },
+    /// Discard the pending key and keep signing with the current key.
+    Abort { name: String },
 }
 
 #[derive(Args)]
@@ -328,7 +365,7 @@ pub struct ImportKeySource {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Read an unencrypted Ed25519 OpenSSH private key (use - for stdin)"
+        help = "Read an unencrypted ed25519, mldsa44-ed25519 or mldsa87-p384 OpenSSH private key (use - for stdin)"
     )]
     file: Option<PathBuf>,
     #[arg(long, help = "Read the private key from stdin")]
@@ -343,7 +380,7 @@ impl ImportKeySource {
     fn read(&self) -> anyhow::Result<Zeroizing<String>> {
         match &self.file {
             Some(path) if !self.uses_stdin() => Ok(Zeroizing::new(config::secure_read(path)?)),
-            _ => Ok(read_secret(true, "")?),
+            _ => Ok(read_private_key_stdin()?),
         }
     }
 }
@@ -547,6 +584,9 @@ pub async fn rpc(config: &ClientConfig, op: Operation, command: Command) -> anyh
         ListZones => admin.list_zones(request).await?,
         UpdateZone => admin.update_zone(request).await?,
         RemoveZone => admin.remove_zone(request).await?,
+        StartZoneMigration => admin.start_zone_migration(request).await?,
+        FinishZoneMigration => admin.finish_zone_migration(request).await?,
+        AbortZoneMigration => admin.abort_zone_migration(request).await?,
         CreateUser => admin.create_user(request).await?,
         ListUsers => admin.list_users(request).await?,
         UpdateUser => admin.update_user(request).await?,
@@ -625,7 +665,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 },
         } => session.unlock(secret_stdin, connection).await,
         Action::Configure(args) => session.configure(args),
-        Action::GenKey { file, comment } => session.gen_key(file, &comment),
+        Action::GenKey {
+            file,
+            comment,
+            algorithm,
+        } => session.gen_key(file, &comment, algorithm),
         Action::PubKey { zone, connection } => {
             let config = session.load(connection)?;
             let mut command = new_command();
@@ -708,6 +752,12 @@ impl Session {
             println!("{}", reply.state);
         } else if !reply.public_key.is_empty() {
             println!("{}\n{}", reply.public_key, reply.fingerprint);
+            if !reply.migration_public_key.is_empty() {
+                println!(
+                    "{}\n{} (pending migration)",
+                    reply.migration_public_key, reply.migration_fingerprint
+                );
+            }
         } else if !reply.resources.is_empty() {
             println!("{}", resource_table(&reply.resources, self.verbose));
             if !reply.next_page_token.is_empty() {
@@ -936,19 +986,25 @@ impl Session {
         )
     }
 
-    fn gen_key(&self, file: Option<PathBuf>, comment: &str) -> anyhow::Result<()> {
+    fn gen_key(
+        &self,
+        file: Option<PathBuf>,
+        comment: &str,
+        algorithm: Algorithm,
+    ) -> anyhow::Result<()> {
         let private = match file {
             Some(file) => file,
             None => home::home_dir()
                 .context("home directory unavailable")?
-                .join(".ssh/id_ed25519"),
+                .join(".ssh")
+                .join(algorithm.default_file_name()),
         };
         let public = PathBuf::from(format!("{}.pub", private.display()));
         if private.exists() || public.exists() {
             bail!("key files already exist");
         }
-        let key = crate::signing::generate(comment)?;
-        let pem = key.to_openssh(ssh_key::LineEnding::LF)?;
+        let key = KeyPair::generate(algorithm, comment)?;
+        let pem = key.to_openssh()?;
         config::exclusive(&private, pem.as_bytes(), 0o600)?;
         config::exclusive(
             &public,
@@ -1230,11 +1286,23 @@ fn shell_quote(path: &Path) -> anyhow::Result<String> {
 
 fn resource_table(resources: &[protocol::Resource], verbose: bool) -> comfy_table::Table {
     let show_user = resources.iter().any(|resource| !resource.user.is_empty());
+    let show_algorithm = resources
+        .iter()
+        .any(|resource| !resource.algorithm.is_empty());
+    let show_migration = resources
+        .iter()
+        .any(|resource| !resource.migration_algorithm.is_empty());
     let mut table = comfy_table::Table::new();
     table.load_style(comfy_table::presets::UTF8_FULL_CONDENSED);
     let mut header = vec!["Name", "Max duration", "Status"];
     if show_user {
         header.push("User");
+    }
+    if show_algorithm {
+        header.push("Algorithm");
+    }
+    if show_migration {
+        header.push("Migrating to");
     }
     if verbose {
         header.push("ID");
@@ -1253,6 +1321,12 @@ fn resource_table(resources: &[protocol::Resource], verbose: bool) -> comfy_tabl
         ];
         if show_user {
             row.push(resource.user.clone());
+        }
+        if show_algorithm {
+            row.push(resource.algorithm.clone());
+        }
+        if show_migration {
+            row.push(resource.migration_algorithm.clone());
         }
         if verbose {
             row.push(resource.id.clone());
@@ -1278,8 +1352,10 @@ pub fn certificate_path(public_key: &Path) -> anyhow::Result<PathBuf> {
 
 /// Find the single public key in an SSH directory.
 pub fn discover_key(ssh_dir: &Path) -> anyhow::Result<PathBuf> {
-    const CANDIDATES: [&str; 6] = [
+    const CANDIDATES: [&str; 8] = [
         "id_ed25519.pub",
+        "id_mldsa44_ed25519.pub",
+        "id_mldsa87_p384.pub",
         "id_ecdsa.pub",
         "id_rsa.pub",
         "id_dsa.pub",
@@ -1302,9 +1378,14 @@ fn admin_command(admin: Admin) -> anyhow::Result<(Operation, Command)> {
     let mut command = new_command();
     let op = match admin {
         Admin::Zone { command: zone } => match zone {
-            Zone::Add { name, max_duration } => {
+            Zone::Add {
+                name,
+                max_duration,
+                algorithm,
+            } => {
                 command.name = name;
                 command.max_duration = auth::parse_duration(&max_duration)?;
+                command.algorithm = algorithm.name().into();
                 Operation::CreateZone
             }
             Zone::Import {
@@ -1333,6 +1414,21 @@ fn admin_command(admin: Admin) -> anyhow::Result<(Operation, Command)> {
                 command.name = name;
                 Operation::RemoveZone
             }
+            Zone::Migrate { command: migration } => match migration {
+                ZoneMigration::Start { name, algorithm } => {
+                    command.name = name;
+                    command.algorithm = algorithm.name().into();
+                    Operation::StartZoneMigration
+                }
+                ZoneMigration::Finish { name } => {
+                    command.name = name;
+                    Operation::FinishZoneMigration
+                }
+                ZoneMigration::Abort { name } => {
+                    command.name = name;
+                    Operation::AbortZoneMigration
+                }
+            },
         },
         Admin::User { command: user } => match user {
             User::Add { name, max_duration } => {

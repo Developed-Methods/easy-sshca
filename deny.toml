@@ -8,6 +8,13 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# SQLCipher's C sources, bundled by libsqlite3-sys 0.39 and later. SQLite is
+# public domain ("blessing") and the bundled libtomcrypt is public domain or
+# WTFPL. Earlier libsqlite3-sys versions bundled the same code as MIT.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [licenses.private]
 ignore = true
 

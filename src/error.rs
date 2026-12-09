@@ -112,12 +112,6 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-impl From<ssh_key::Error> for Error {
-    fn from(_: ssh_key::Error) -> Self {
-        Self::input("invalid SSH key or certificate")
-    }
-}
-
 impl From<std::io::Error> for Error {
     fn from(_: std::io::Error) -> Self {
         Self::internal()

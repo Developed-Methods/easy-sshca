@@ -48,6 +48,9 @@ operations! {
     ListZones,
     UpdateZone,
     RemoveZone,
+    StartZoneMigration,
+    FinishZoneMigration,
+    AbortZoneMigration,
     CreateUser,
     ListUsers,
     UpdateUser,
@@ -79,6 +82,9 @@ impl Operation {
                 | ListZones
                 | UpdateZone
                 | RemoveZone
+                | StartZoneMigration
+                | FinishZoneMigration
+                | AbortZoneMigration
                 | CreateUser
                 | ListUsers
                 | UpdateUser

@@ -16,6 +16,7 @@ message Command {
   uint32 page_size = 11;
   string page_token = 12;
   optional bool active = 13;
+  string algorithm = 14;
 }
 message Resource {
   string id = 1;
@@ -26,6 +27,9 @@ message Resource {
   bool totp_enrolled = 6;
   repeated string zones = 7;
   string fingerprint = 8;
+  string algorithm = 9;
+  string migration_algorithm = 10;
+  string migration_fingerprint = 11;
 }
 message Reply {
   string request_id = 1;
@@ -41,6 +45,8 @@ message Reply {
   uint64 expires_at = 11;
   uint64 effective_duration = 12;
   string server = 13;
+  string migration_public_key = 14;
+  string migration_fingerprint = 15;
 }
 message ErrorDetail {
   string request_id = 1;
@@ -59,6 +65,9 @@ service AdminService {
   rpc ListZones(Command) returns (Reply);
   rpc UpdateZone(Command) returns (Reply);
   rpc RemoveZone(Command) returns (Reply);
+  rpc StartZoneMigration(Command) returns (Reply);
+  rpc FinishZoneMigration(Command) returns (Reply);
+  rpc AbortZoneMigration(Command) returns (Reply);
   rpc CreateUser(Command) returns (Reply);
   rpc ListUsers(Command) returns (Reply);
   rpc UpdateUser(Command) returns (Reply);
